@@ -9,7 +9,7 @@ jobs:
     timeout-minutes: 75
     env:
       TARGET: aarch64-apple-darwin
-      SOURCE_SHA: 0d0702ab64c419df8b23a478ac3c045846dbdda8
+      SOURCE_SHA: a3bb282ccd186d33ff3a9af6529daa7e30aca9c6
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v7
@@ -40,6 +40,14 @@ jobs:
           HOME="$(mktemp -d)"
           "$binary" --version
           "$binary" --help
+          check_workspace="$(mktemp -d)"
+          (
+            bin="$PWD/$binary"
+            cd "$check_workspace"
+            "$bin" sandbox --json status > seatbelt-status.json
+            cat seatbelt-status.json
+            python3 -c 'import json; d=json.load(open("seatbelt-status.json")); assert d["enabled"] and d["isReady"] and d["mode"] == "workspace-write"'
+          )
           python3 scripts/release-metadata.py dist
           install -m 755 "$binary" dist/vanora
           mkdir -p out
