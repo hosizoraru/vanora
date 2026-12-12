@@ -1,0 +1,55 @@
+name: Vanora macOS ARM64
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos-arm64:
+    runs-on: macos-26
+    timeout-minutes: 75
+    env:
+      TARGET: aarch64-apple-darwin
+      SOURCE_SHA: 0d0702ab64c419df8b23a478ac3c045846dbdda8
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - name: Build locked release
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          rustc --version --verbose
+          sw_vers
+          df -h .
+          python3 scripts/build-release.py --target "$TARGET"
+      - name: Verify and package portable TUI
+        run: |
+          set -euo pipefail
+          binary="target/$TARGET/release/vanora"
+          file "$binary"
+          test "$(xcrun lipo -archs "$binary")" = arm64
+          xcrun vtool -show-build "$binary"
+          export HOME
+          HOME="$(mktemp -d)"
+          "$binary" --version
+          "$binary" --help
+          python3 scripts/release-metadata.py dist
+          install -m 755 "$binary" dist/vanora
+          mkdir -p out
+          tar -czf "out/vanora-$TARGET.tar.gz" -C dist vanora LICENSE THIRD_PARTY_NOTICES.md SOURCE.txt third-party-licenses
+          (cd out && shasum -a 256 "vanora-$TARGET.tar.gz" > "vanora-$TARGET.tar.gz.sha256")
+          cat "out/vanora-$TARGET.tar.gz.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vanora-aarch64-apple-darwin
+          path: out/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
