@@ -22,11 +22,19 @@ For multi-stage subagent orchestration (`agent`, `parallel`, `pipeline`,
 - `tools`: callable built-in and MCP tools. Non-identifier names are exposed
   with underscores and via bracket notation. Rejected promises represent tool
   errors and can be handled with `try`/`catch` or `Promise.allSettled()`.
+- `await api("read", "github", { query: "release", namespace: "github" })`
+  returns TypeScript declarations for tools, namespaces and searches in one
+  string. Large namespaces return a name index. A tool can be called with
+  different capitalization or punctuation when the spelling is unambiguous.
+  The same permissions and tool visibility apply to every spelling.
 - `ALL_TOOLS`, `searchTools()`, `describeTool()`, `describeNamespace()`:
-  inspect callable tools and descriptions. `codemode.inlineBudget` (default
-  `3000`) caps estimated tokens of nested schemas inlined into the tool
-  description. Use top-level `tool_search` for delegation tools such as `agent`
-  or `workflow`.
+  inspect callable tools and descriptions. Each `ALL_TOOLS` entry includes
+  its `outputSchema`. The `codemode` section of the system prompt lists
+  callable tools and MCP namespaces. The tool description stays stable when
+  the catalog changes. `codemode.inlineBudget` caps the estimated tokens for
+  optional declarations and defaults to zero. In `only` mode, declarations
+  hidden from the top-level tool list are included even at zero budget.
+  Use top-level `tool_search` for delegation tools such as `agent` or `workflow`.
 - `text(value)` / `image(dataUrlOrImageBlock)`: emit text or an image (saved to
   a temporary copy whose path is reported).
 - `console.log()` through `console.debug()`: collected after text/return output
@@ -39,6 +47,26 @@ For multi-stage subagent orchestration (`agent`, `parallel`, `pipeline`,
   are discarded. Persistent sessions save store state on the active branch for
   resume and fork. Store writes are authorized separately (`read-only` rejects;
   `ask` prompts once per session).
+
+### Image generation
+
+Use `models.getAvailableOfType("image", provider)` to find models for an
+account. OpenRouter models select either the chat or dedicated image endpoint
+from the catalog. Radius models use the account's gateway. Pass image blocks
+as input only when the model lists `"image"` in `input`.
+
+```js
+const [model] = await models.getAvailableOfType("image", "openrouter");
+if (!model) throw Error("No OpenRouter image model available");
+const result = await models.generateImages(model, {
+  input: [{ type: "text", text: "Draw a red canoe on a quiet lake" }],
+}, { aspectRatio: "16:9" });
+if (result.stopReason !== "stop") throw Error(result.errorMessage);
+for (const block of result.output) {
+  if (block.type === "image") image(block);
+  else text(block.text);
+}
+```
 
 ## Sandbox and limits
 

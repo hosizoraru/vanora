@@ -53,6 +53,11 @@ sandbox. Background processes terminate with the command. Cancelled,
 timed-out, or failed commands release their sandbox session. Idle sandboxes
 close after 10 minutes or when the session ends.
 
+On Unix, `bash` calls and manual `!` commands use `bash -c`. Outside the
+sandbox they inherit Vanora's environment and skip login profiles. Export
+any required `PATH` changes before starting Vanora, or use `bash -lc '…'`
+for a command that needs a login profile.
+
 The model's `bash` tool rejects explicit delay commands such as `sleep` and
 standalone `wait`. For a running command, use `write_stdin` to inspect available
 output or send input. Sessions with completion delivery enabled receive the
@@ -65,19 +70,25 @@ host user and request approval before starting in sandboxed sessions (see
 
 ### Protected paths
 
-- Sandboxed commands and host-side `write` and `edit` tools cannot write to
-  `.git` or `.env`.
+- Sandboxed commands and the host-side `write`, `edit`, and `apply_patch` tools
+  cannot write to `.git` or `.env`.
 - `<workspace>/.vanora` is write-protected by default so sandboxed
   commands cannot alter project configuration.
-  Explicit `write`/`edit` calls to `.vanora` require outside-sandbox approval.
+  Explicit `write`, `edit`, or `apply_patch` calls to `.vanora` require
+  outside-sandbox approval.
   Vanora refuses writes through unapproved symlinks and writes to `.vanora`
   during delegated Host tasks.
 
 For a Host task or subagent checkout under `.vanora`, the sandbox exposes
 only the selected workspace. Its parent and sibling checkouts stay private.
 
-Write protection still permits reads. Use `denyRead` to hide files from
-shell commands. On Linux, newly created matches for `denyWrite` globs can
+Write protection still permits reads. The [host policy](#host-policy) applies
+to sandboxed commands and the built-in file tools. Use `denyRead` to block
+access and hide entries from `ls`, `find` and `grep`. Use `denyWrite` to
+prevent changes. File tools refuse hard links when the applicable rules
+cannot exclude a protected alias.
+
+On Linux, newly created matches for `denyWrite` globs can
 remain visible until the command exits. On Windows, MXC protects exact
 paths in existing directories. New nested directories are checked on the
 next launch. See the [Windows backend guide](../crates/vanora-sandbox/src/backend/windows/README.md).
@@ -157,9 +168,11 @@ Session permissions combine two independent axes:
 
 `danger-full-access` and separately approved `require_escalated` commands run
 outside sandbox confinement and sandbox network policy. Protected paths and
-explicit permission rules still apply. In `workspace-write`, `write` and `edit`
-accept relative or absolute paths inside the workspace; paths outside the
-workspace follow the approval policy.
+explicit permission rules still apply. In `workspace-write`, `write`, `edit`,
+and `apply_patch` accept relative or absolute paths inside the workspace; paths
+outside the workspace follow the approval policy. A patch is judged on every
+path it names, including both sides of a move, and rules written for `Write`
+or `Edit` select the files a patch changes.
 
 ### Presets
 
@@ -286,8 +299,13 @@ paths and destinations in `details.effectiveAdditionalPermissions`.
 | `with_additional_permissions` | Requests additional access for this command |
 | `require_escalated` | Requests execution outside the sandbox under the escalation policy |
 
-Only `with_additional_permissions` accepts `additionalPermissions`. It
-requires a nonempty `justification` and at least one resource. Omit `prefixRule` and `desktopSessionId`.
+For ordinary workspace commands, use `use_default` and omit
+`additionalPermissions` (`null` in strict mode). Both `require_escalated` and
+`with_additional_permissions` require a nonempty `justification`. Do not
+escalate to retry a denied request.
+
+Only `with_additional_permissions` accepts additional resources. Specify at
+least one in `additionalPermissions` and omit `prefixRule` and `desktopSessionId`.
 Use absolute paths to existing directories outside the workspace. Wildcards,
 `..`, home directories, credential stores and conflicting or protected roots
 are rejected. The host resolves aliases and rechecks directory identities

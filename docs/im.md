@@ -242,7 +242,7 @@ replied to, or sent a command (`/command@BotName` is supported).
 | `/status` | Show bound session state. |
 | `/abort` | Cancel the active run. |
 | `/model` | List models; `/model <provider>/<model>` switches. |
-| `/allow <n> [once\|session]` | Approve a permission request or plan (owner-only in multi-user groups). For [additional sandbox permissions](sandbox.md#additional-sandbox-permissions), only the Host Owner can approve, using `once`. |
+| `/allow <n> [once\|session]` | Approve a permission request or plan (owner-only in multi-user groups). Only the Host Owner can approve [additional sandbox permissions](sandbox.md#additional-sandbox-permissions). Use the number shown for that command with `once`. |
 | `/deny <n>` | Deny a permission request or keep planning (owner-only in multi-user groups). |
 | `/answer <n> <text>` | Answer an `ask` question (number, comma-separated numbers, label, or free text; one line per question for multi-question forms). |
 | `/chat <message>` | Record side chat in a multi-user group without triggering a reply. |
@@ -250,7 +250,7 @@ replied to, or sent a command (`/command@BotName` is supported).
 
 Multiple chats or adapter instances can use `/use` to continue the same
 conversation. New IM prompts wait for their own run instead of steering or
-joining another client's active run. Their streaming and final replies go only
+joining another peer's active run. Their streaming and final replies go only
 to the originating chat. The session still has one shared history: subsequent
 turns can use its earlier messages as context. Run separation requires the
 current server; an older server rejects new IM prompts instead of silently
@@ -258,7 +258,7 @@ mixing them. Interaction cards go only to the binding that submitted the prompt,
 or to that group's explicitly configured owner DM. Vanora stores the prompt
 origin so reconnecting doesn't move an approval to another chat. Interactions
 without an attributable IM prompt (including from an older server that does
-not report the origin) can be answered in the original Vanora client.
+not report the origin) can be answered in the Vanora session where the prompt originated.
 
 Permission prompts and single-choice single-question forms render as buttons
 where supported (`/answer` also works for free text); multi-select and

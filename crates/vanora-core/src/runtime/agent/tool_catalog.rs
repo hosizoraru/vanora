@@ -1,0 +1,660 @@
+//! Request-visible tool definitions and deferred tool discovery.
+
+use std::collections::HashSet;
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+use crate::runtime::{
+    CodeModeMode, ToolWorkspace,
+    mcp::McpClientManager,
+    model::{Message, ToolSpec},
+    permissions::SessionPermissions,
+    plugins::PluginManager,
+    tools,
+};
+
+#[cfg(test)]
+pub(crate) fn current_model_tool_specs(
+    messages: &[Message],
+    mcp: &McpClientManager,
+    plugins: Option<&PluginManager>,
+    allowed_tools: Option<&HashSet<String>>,
+    codemode_mode: CodeModeMode,
+    codemode_inline_budget: Option<usize>,
+    session_search_enabled: bool,
+) -> Result<Vec<crate::runtime::model::ToolSpec>> {
+    let catalog = ModelToolCatalog::new(
+        mcp,
+        plugins,
+        allowed_tools,
+        codemode_mode,
+        session_search_enabled,
+        false,
+        // A helper for tests that do not model a specific agent's editing tools.
+        EditToolPreference::Replacements,
+    )?;
+    Ok(catalog
+        .visible(messages, mcp, codemode_inline_budget, false, false, |_| {
+            false
+        })
+        .specs)
+}
+
+/// Which file-editing tool a session's model is offered.
+///
+/// The Codex models were trained on the Codex patch format, so they are offered
+/// `apply_patch`. Every other model keeps the exact-text `edit` and `write`
+/// tools. Whether a model can use OpenAI's grammar form is a separate provider
+/// question: an unsupported provider sends the same tool as a plain function.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EditToolPreference {
+    ApplyPatch,
+    Replacements,
+}
+
+impl EditToolPreference {
+    /// Prefer the patch tool for the Codex and GPT-5 families.
+    pub(crate) fn for_model(model: &str) -> Self {
+        let id = model
+            .rsplit('/')
+            .next()
+            .unwrap_or(model)
+            .trim()
+            .to_ascii_lowercase();
+        if patch_trained_family(&id) {
+            Self::ApplyPatch
+        } else {
+            Self::Replacements
+        }
+    }
+}
+
+/// Whether a lowercase model id names a family trained on the patch format.
+///
+/// `gpt-5`, `gpt-5.3-codex` and `gpt-6.3-astra` are trained families; a version
+/// prefix only counts when the id ends there or continues with a separator, so
+/// a hypothetical `gpt-50` stays out.
+fn patch_trained_family(id: &str) -> bool {
+    let Some(version) = id.strip_prefix("gpt-") else {
+        return id.starts_with("codex");
+    };
+    ["5", "6"].iter().any(|major| {
+        version.strip_prefix(major).is_some_and(|rest| {
+            rest.chars()
+                .next()
+                .is_none_or(|next| matches!(next, '.' | '-' | '_'))
+        })
+    })
+}
+
+/// The two parts of a request's tool catalog are built from the same visibility rules.
+pub(crate) struct RequestTools {
+    pub(crate) specs: Vec<ToolSpec>,
+    pub(super) codemode_prompt: String,
+}
+
+/// Exposure changes the request only. Dispatch still enforces the advertised set and permissions.
+pub(crate) struct ModelToolCatalog {
+    pub(super) direct: Vec<crate::runtime::model::ToolSpec>,
+    pub(super) deferred: Vec<crate::runtime::model::ToolSpec>,
+    write_stdin: Option<crate::runtime::model::ToolSpec>,
+    exit_plan_mode: Option<crate::runtime::model::ToolSpec>,
+    compact: bool,
+    codemode_mode: CodeModeMode,
+    codemode_tools: Vec<ToolSpec>,
+    pending_namespaces: Vec<String>,
+}
+
+impl ModelToolCatalog {
+    pub(crate) fn new(
+        mcp: &McpClientManager,
+        plugins: Option<&PluginManager>,
+        allowed_tools: Option<&HashSet<String>>,
+        codemode_mode: CodeModeMode,
+        session_search_enabled: bool,
+        compact: bool,
+        edit_tool: EditToolPreference,
+    ) -> Result<Self> {
+        let definitions =
+            tools::definitions_for_with_plugins(allowed_tools, plugins, session_search_enabled)?;
+        let scripts_only = codemode_mode == CodeModeMode::Only
+            && definitions.iter().any(|tool| tool.name == "codemode");
+        let compact = compact && allowed_tools.is_none() && !scripts_only;
+        let codemode_tools = if definitions.iter().any(|tool| tool.name == "codemode") {
+            definitions
+                .iter()
+                .chain(mcp.definitions())
+                .filter(|tool| {
+                    tools::is_codemode_tool(&tool.name)
+                        && allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name))
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut catalog = Self {
+            direct: Vec::new(),
+            deferred: Vec::new(),
+            write_stdin: None,
+            exit_plan_mode: None,
+            compact,
+            codemode_mode,
+            codemode_tools,
+            pending_namespaces: mcp.pending_namespaces(allowed_tools),
+        };
+        let mut search = None;
+        // The model's preference decides the default, and an explicit tool list
+        // decides for itself: a session that names the patch tool gets it.
+        let patch_tool = edit_tool == EditToolPreference::ApplyPatch
+            || allowed_tools.is_some_and(|allowed| allowed.contains(tools::APPLY_PATCH_TOOL_NAME));
+        for tool in definitions {
+            match tool.name.as_str() {
+                "tool_search" => search = Some(tool),
+                crate::runtime::html_preview::TOOL_NAME => {}
+                "write_stdin" if compact => catalog.write_stdin = Some(tool),
+                "exit_plan_mode" if compact => catalog.exit_plan_mode = Some(tool),
+                // A model that was not trained on the patch format keeps the
+                // exact-text tools only; the tool stays out of the catalog
+                // entirely rather than being hidden at serialization time.
+                name if name == tools::APPLY_PATCH_TOOL_NAME => {
+                    if patch_tool {
+                        catalog.direct.push(tool);
+                    }
+                }
+                "read" | "bash" | "edit" | "write" | "grep" | "find" => catalog.direct.push(tool),
+                _ if plugins.is_some_and(|plugins| {
+                    plugins
+                        .tools()
+                        .any(|plugin_tool| plugin_tool.name == tool.name)
+                }) =>
+                {
+                    catalog.direct.push(tool)
+                }
+                _ => catalog.add_optional(tool),
+            }
+        }
+        catalog.direct.extend(
+            mcp.direct_definitions()
+                .into_iter()
+                .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name))),
+        );
+        let searchable_mcp = mcp
+            .searchable_definitions()
+            .into_iter()
+            .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
+            .collect::<Vec<_>>();
+        let mcp_search_enabled = !searchable_mcp.is_empty()
+            && (mcp.has_deferred_tools()
+                || allowed_tools.is_some_and(|allowed| allowed.contains("tool_search")));
+        if mcp_search_enabled || !compact {
+            catalog.deferred.extend(searchable_mcp);
+        }
+        if !scripts_only
+            && (compact || mcp_search_enabled)
+            && let Some(search) = search
+        {
+            catalog.direct.push(search);
+        }
+        if tools::search_disabled_by_env() {
+            catalog.disable_web_search();
+        }
+        Ok(catalog)
+    }
+
+    pub(crate) fn disable_web_search(&mut self) {
+        self.remove("web_search");
+    }
+
+    pub(crate) fn apply_sandbox_tools(
+        &mut self,
+        permissions: &SessionPermissions,
+        interactive: bool,
+    ) {
+        permissions.apply_sandbox_tools(&mut self.direct, interactive);
+        // CodeMode can inline the shell declaration even when bash is also a direct tool.
+        permissions.apply_sandbox_tools(&mut self.codemode_tools, interactive);
+    }
+
+    pub(super) fn exposes_shell(&self, visible: &[ToolSpec]) -> bool {
+        visible.iter().any(|tool| tool.name == "bash")
+            || (self.codemode_mode == CodeModeMode::Only
+                && visible.iter().any(|tool| tool.name == "codemode")
+                && self.codemode_tools.iter().any(|tool| tool.name == "bash"))
+    }
+
+    pub(crate) fn remove(&mut self, name: &str) {
+        self.direct.retain(|tool| tool.name != name);
+        self.deferred.retain(|tool| tool.name != name);
+        self.codemode_tools.retain(|tool| tool.name != name);
+    }
+
+    /// Restrict the top-level Super Agent catalog to coordination tools so
+    /// workspace reads, edits, and shell commands execute inside isolated
+    /// worker subagents rather than polluting the shared room context.
+    pub(crate) fn retain_super_agent_tools(&mut self, allowed: &HashSet<String>) {
+        self.direct.retain(|tool| allowed.contains(&tool.name));
+        for tool in std::mem::take(&mut self.deferred) {
+            if allowed.contains(&tool.name)
+                && !self
+                    .direct
+                    .iter()
+                    .any(|existing| existing.name == tool.name)
+            {
+                self.direct.push(tool);
+            }
+        }
+        self.write_stdin = None;
+        self.exit_plan_mode = None;
+        self.codemode_tools.clear();
+        self.pending_namespaces.clear();
+        self.compact = false;
+    }
+
+    pub(crate) fn restrict_to_workspace(&mut self, workspace: &ToolWorkspace) {
+        if workspace.lsp().is_none() {
+            self.remove("lsp");
+            self.remove("lsp_diagnostics");
+            self.codemode_tools
+                .retain(|tool| !matches!(tool.name.as_str(), "lsp" | "lsp_diagnostics"));
+        }
+    }
+
+    pub(super) fn add_optional(&mut self, tool: crate::runtime::model::ToolSpec) {
+        if self.compact {
+            self.deferred.push(tool);
+        } else {
+            self.direct.push(tool);
+        }
+    }
+
+    fn describe_search(&self, search: &mut ToolSpec) {
+        use std::fmt::Write as _;
+
+        let hints = tools::DEFERRED_TOOL_HINTS
+            .iter()
+            .filter(|(name, _)| self.deferred.iter().any(|tool| tool.name == *name));
+        if self.compact {
+            search
+                .description
+                .push_str("\n\nAdditional capabilities available in this session:");
+            for (name, use_case) in hints {
+                let _ = write!(search.description, "\n- {name} — {use_case}.");
+            }
+        }
+        let mcp_sources = self
+            .deferred
+            .iter()
+            .filter_map(|tool| {
+                let (server, _) = tool.name.strip_prefix("mcp__")?.split_once("__")?;
+                Some(server)
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        if !mcp_sources.is_empty() {
+            search.description.push_str(
+                "\n\nConnected MCP tools are searchable by server and action. Sources include ",
+            );
+            for (index, source) in mcp_sources.iter().take(8).enumerate() {
+                if index > 0 {
+                    search.description.push_str(", ");
+                }
+                search.description.push_str(source);
+            }
+            search.description.push('.');
+        }
+    }
+
+    pub(crate) fn visible(
+        &self,
+        messages: &[Message],
+        mcp: &McpClientManager,
+        codemode_inline_budget: Option<usize>,
+        plan_active: bool,
+        goal_active: bool,
+        shell_session_available: impl Fn(&str) -> bool,
+    ) -> RequestTools {
+        let mut visible = self.direct.clone();
+        if let Some(search) = visible.iter_mut().find(|tool| tool.name == "tool_search") {
+            self.describe_search(search);
+        }
+        for name in restored_tool_search_names(messages) {
+            if let Some(tool) = self.deferred.iter().find(|tool| tool.name == name)
+                && !visible.iter().any(|active| active.name == name)
+            {
+                visible.push(tool.clone());
+            }
+        }
+        if goal_active
+            && !visible.iter().any(|tool| tool.name == "goal")
+            && let Some(tool) = self.deferred.iter().find(|tool| tool.name == "goal")
+        {
+            visible.push(tool.clone());
+        }
+        if let Some(tool) = &self.write_stdin
+            && has_pending_shell_output(messages, shell_session_available)
+        {
+            visible.push(tool.clone());
+        }
+        if let Some(tool) = &self.exit_plan_mode
+            && plan_active
+        {
+            visible.push(tool.clone());
+        }
+        let codemode_prompt = crate::runtime::codemode::prepare_model_tools(
+            &mut visible,
+            &self.codemode_tools,
+            &self.pending_namespaces,
+            mcp,
+            self.codemode_mode,
+            codemode_inline_budget,
+        );
+        RequestTools {
+            specs: visible,
+            codemode_prompt,
+        }
+    }
+}
+
+fn has_pending_shell_output(
+    messages: &[Message],
+    shell_session_available: impl Fn(&str) -> bool,
+) -> bool {
+    let mut seen = HashSet::new();
+    for message in messages.iter().rev() {
+        let Message::ToolResult {
+            replay: Some(result),
+            ..
+        } = message
+        else {
+            continue;
+        };
+        if !matches!(result.tool_name.as_str(), "bash" | "write_stdin") {
+            continue;
+        }
+        let Some(details) = &result.details else {
+            continue;
+        };
+        if let Some(id) = details["sessionId"].as_str()
+            && seen.insert(id)
+            && details["status"] == "running"
+            && shell_session_available(id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn restored_tool_search_names(messages: &[Message]) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    for message in messages {
+        let Message::ToolResult {
+            is_error: false,
+            replay: Some(replay),
+            ..
+        } = message
+        else {
+            continue;
+        };
+        if replay.tool_name != "tool_search" || replay.is_error {
+            continue;
+        }
+        let Some(loaded) = replay
+            .details
+            .as_ref()
+            .and_then(|details| details.get("loaded"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for name in loaded
+            .iter()
+            .filter_map(Value::as_str)
+            .map(crate::protocol::browser_use::canonical_tool_name)
+        {
+            if seen.insert(name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+pub(super) fn search_and_load_tools(
+    input: &Value,
+    active_tools: &mut Vec<crate::runtime::model::ToolSpec>,
+    request_tool_names: &HashSet<String>,
+    deferred: &[crate::runtime::model::ToolSpec],
+) -> Result<(String, Vec<String>)> {
+    use std::fmt::Write as _;
+
+    const DEFAULT_LIMIT: usize = 8;
+
+    let query = input
+        .get("query")
+        .and_then(Value::as_str)
+        .context("`query` must be a string")?
+        .trim();
+    if query.is_empty() {
+        anyhow::bail!("`query` must not be empty");
+    }
+    let limit = match input.get("limit") {
+        None => DEFAULT_LIMIT,
+        Some(value) => value
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .filter(|value| *value > 0)
+            .context("`limit` must be a positive integer")?,
+    };
+    let active_names = active_tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<HashSet<_>>();
+    let candidates = active_tools
+        .iter()
+        // The search description contains other tools' names and use cases.
+        .filter(|tool| tool.name != "tool_search" || tool.name == query)
+        .chain(
+            deferred
+                .iter()
+                .filter(|tool| !active_names.contains(tool.name.as_str())),
+        )
+        .collect::<Vec<_>>();
+    let exact = crate::protocol::browser_use::canonical_tool_name(query);
+    let matches = if let Some(index) = candidates.iter().position(|tool| tool.name == exact) {
+        vec![index]
+    } else {
+        crate::runtime::codemode::search_tool_specs(query, limit, &candidates)
+    };
+    if matches.is_empty() {
+        return Ok((
+            "No matching tools in this session's tool catalog.".to_owned(),
+            Vec::new(),
+        ));
+    }
+
+    let mut text = String::from("Matching tools:");
+    let mut loaded = Vec::new();
+    for index in matches {
+        let tool = candidates[index];
+        let availability = if request_tool_names.contains(&tool.name) {
+            "already available"
+        } else {
+            "available on the next model request"
+        };
+        let description = tool.description.trim().lines().next().unwrap_or_default();
+        let _ = write!(text, "\n- {} ({availability}): {description}", tool.name);
+        if !active_names.contains(tool.name.as_str()) {
+            loaded.push(tool.clone());
+        }
+    }
+    let names = loaded
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect::<Vec<_>>();
+    active_tools.extend(loaded);
+    Ok((text, names))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::agent::tool_result_message_with_details;
+    use crate::runtime::model::ToolCall;
+
+    #[test]
+    fn compact_tools_follow_plan_goal_and_shell_session_state() -> Result<()> {
+        let mcp = McpClientManager::empty(std::env::current_dir()?);
+        let catalog = ModelToolCatalog::new(
+            &mcp,
+            None,
+            None,
+            CodeModeMode::On,
+            false,
+            true,
+            EditToolPreference::Replacements,
+        )?;
+        let result = |tool: &str, status: &str| {
+            tool_result_message_with_details(
+                &ToolCall {
+                    id: tool.to_owned(),
+                    name: tool.to_owned(),
+                    input: Value::Null,
+                    arguments_error: None,
+                },
+                String::new(),
+                false,
+                None,
+                serde_json::json!({"sessionId": "cmd-1", "status": status}),
+            )
+        };
+        let mut messages = vec![result("bash", "running")];
+        let active = catalog.visible(&messages, &mcp, None, true, true, |id| id == "cmd-1");
+        for name in ["write_stdin", "exit_plan_mode", "goal"] {
+            assert!(active.specs.iter().any(|tool| tool.name == name), "{name}");
+        }
+        messages.push(result("write_stdin", "exited"));
+        let finished = catalog.visible(&messages, &mcp, None, false, false, |_| true);
+        assert!(!finished.specs.iter().any(|tool| tool.name == "write_stdin"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_patch_tool_follows_the_models_editing_preference() -> Result<()> {
+        let mcp = McpClientManager::empty(std::env::current_dir()?);
+        let visible = |model: &str, compact: bool| -> Result<Vec<String>> {
+            let catalog = ModelToolCatalog::new(
+                &mcp,
+                None,
+                None,
+                CodeModeMode::On,
+                false,
+                compact,
+                EditToolPreference::for_model(model),
+            )?;
+            Ok(catalog
+                .visible(&[], &mcp, None, false, false, |_| false)
+                .specs
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect())
+        };
+        for model in [
+            "gpt-5",
+            "gpt-5.3-codex",
+            "gpt-6.3-astra",
+            "openai/gpt-5.4",
+            "codex-mini-latest",
+        ] {
+            for compact in [false, true] {
+                let names = visible(model, compact)?;
+                assert!(
+                    names.iter().any(|name| name == "apply_patch"),
+                    "{model} (compact: {compact}) must be offered the patch tool"
+                );
+                // The exact-text tools stay, so an existing workflow or path
+                // rule that names `edit` or `write` keeps working.
+                assert!(
+                    names.iter().any(|name| name == "edit")
+                        && names.iter().any(|name| name == "write"),
+                    "{model} keeps edit and write"
+                );
+            }
+        }
+        for model in [
+            "claude-sonnet-4.5",
+            "gpt-4o",
+            "gemini-2.5-pro",
+            "gpt-50-preview",
+            "mistral-large",
+        ] {
+            let names = visible(model, false)?;
+            assert!(
+                !names.iter().any(|name| name == "apply_patch"),
+                "{model} must not be offered the patch tool"
+            );
+        }
+        Ok(())
+    }
+
+    /// An explicit tool list is the user's decision, so it overrides the
+    /// model's default editing tools in both directions.
+    #[test]
+    fn an_explicit_tool_list_selects_the_patch_tool_on_any_model() -> Result<()> {
+        let mcp = McpClientManager::empty(std::env::current_dir()?);
+        let allowed = HashSet::from([tools::APPLY_PATCH_TOOL_NAME.to_owned()]);
+        let catalog = ModelToolCatalog::new(
+            &mcp,
+            None,
+            Some(&allowed),
+            CodeModeMode::On,
+            false,
+            false,
+            EditToolPreference::Replacements,
+        )?;
+        let names = catalog
+            .visible(&[], &mcp, None, false, false, |_| false)
+            .specs
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, [tools::APPLY_PATCH_TOOL_NAME]);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_catalog_finds_collaboration_tools_by_capability() -> Result<()> {
+        let mcp = McpClientManager::empty(std::env::current_dir()?);
+        let catalog = ModelToolCatalog::new(
+            &mcp,
+            None,
+            None,
+            CodeModeMode::On,
+            false,
+            true,
+            EditToolPreference::Replacements,
+        )?;
+        for (query, expected) in [
+            ("分别排查几个独立问题", "agent"),
+            ("parallel investigations", "agent"),
+            ("阶段依赖", "workflow"),
+            ("会话间通信", "team_session_list"),
+        ] {
+            let mut active = catalog
+                .visible(&[], &mcp, None, false, false, |_| false)
+                .specs;
+            let names: HashSet<_> = active.iter().map(|tool| tool.name.clone()).collect();
+            assert!(!names.contains(expected));
+            let (_, loaded) = search_and_load_tools(
+                &serde_json::json!({"query": query, "limit": 1}),
+                &mut active,
+                &names,
+                &catalog.deferred,
+            )?;
+            assert_eq!(loaded, [expected], "{query}");
+        }
+        Ok(())
+    }
+}

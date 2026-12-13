@@ -118,38 +118,6 @@ offline without provider credentials.
   entry IDs. Remote TUIs offer interactive history search to owners and paired
   devices only.
 
-## Undo and redo
-
-In the TUI, `/undo` withdraws the latest queued prompt first, or rewinds the
-latest delivered request (cancelling any active run after tool cleanup) and
-returns its prompt to the composer. Repeat `/undo` to step farther back; one
-`/redo` restores the entire staged range. Sending a new message branches from
-the rewound point while keeping prior history in `/tree`.
-
-In trusted Git worktrees (with SHA-256 Git support), saved sessions capture
-regular tracked and eligible untracked files before and after agent steps in a
-private snapshot repository (respecting `.gitignore` and workspace bounds;
-excluding protected paths and submodule worktrees). Restoring changes already
-included in a Git commit asks for confirmation with a diff. External edits to
-target files, conflicting index entries, or a branch switch abort restore
-before moving the session cursor. Changes involving symlinks, hard links, or
-oversized files require conversation-only restore. Snapshot storage is bounded
-so old checkpoints may expire; interrupted restores are tracked via a recovery
-log checked on reopen.
-
-RPC commands:
-
-```json
-{"type":"undo","id":"u1"}
-{"type":"undo","id":"u2","options":{"conversationOnly":true}}
-{"type":"redo","id":"r1"}
-```
-
-`data.status` is `applied`, `queued_prompt`, `confirm`, `conflict` (includes
-conflicting paths), or `unavailable`. For `confirm`, resend the command with
-the returned `options.confirmation` token and `options.conversationOnly` value.
-An applied restore emits `session_history_changed`.
-
 ## Event format
 
 `--mode json` and `--mode rpc` share the same lifecycle event stream:
@@ -214,8 +182,14 @@ In `--mode rpc`:
   including after resume. On OpenAI Responses and Codex WebSockets, Vanora
   keeps completed output items when the response settles. It discards
   unfinished calls and records `aborted before dispatch` for
-  calls that finished generating but never ran. Tools already executing
-  and context compaction finish before steering takes effect.
+  calls that finished generating but never ran.
+- During tool execution, `steer` skips calls that have not started and
+  withdraws their pending approvals. A running `bash` command returns its
+  output and `sessionId` and continues in the background. `write_stdin`
+  finishes sending any input before it stops waiting for output. Explicit
+  termination, other active tools and context compaction finish normally.
+  The next request includes the tool results and queued steering input,
+  even when a background completion arrives at the same time.
 - `follow_up` and `prompt` with `streamingBehavior: "followUp"` wait for
   the current work and steering to finish. A `queued` disposition confirms
   receipt. The user message events indicate when the run consumes the input.
@@ -292,8 +266,23 @@ directory for configuration, credentials, and sessions.
   selection). `--provider` / `VANORA_PROVIDER` restricts to one provider;
   `--model` and `--api` override explicitly. The `vanora` provider loads its
   catalog from `/v1/config`. Bundled provider metadata is tracked in
-  [`pi-catalog-manifest.json`](../crates/vanora/src/runtime/model_catalog/pi-catalog-manifest.json)
+  [`pi-catalog-manifest.json`](../crates/vanora-core/src/runtime/model_catalog/pi-catalog-manifest.json)
   and refreshed from `pi.dev`.
+- **llama.cpp** discovers chat and classifier models from a server running in
+  [router mode](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
+  Use `/login llama.cpp` or set `LLAMA_BASE_URL` to the router URL, such as
+  `http://127.0.0.1:9931`. Set `LLAMA_API_KEY` if the server requires it.
+  Run `vanora --provider llama.cpp --mode json "hello"` to use a discovered
+  model. Vanora checks the templates of loaded and sleeping models to offer
+  supported thinking levels. Unloaded models appear when the router enables
+  automatic loading and retain their last known thinking settings. Use
+  `vanora update --models` to refresh the catalog.
+- **Google Interactions** uses `GEMINI_API_KEY` with
+  `--provider google --api google-interactions --model gemini-4-hydrogen`.
+  Vanora sends the full conversation with `store: false` and keeps the
+  history locally. The default Google API remains `google-generative-ai` (GenerateContent).
+  [Google Interactions](https://aistudio.google.com/docs/interactions-overview)
+  requests use your Gemini API key's quota.
 - **Fast mode** is available on supported OpenAI Responses and Codex models,
   including `gpt-6.2-sol`. Select **Fast** in the TUI model picker or
   pass `fast: true` to `set_model` for a model with `supportsFast: true`.
@@ -321,7 +310,9 @@ directory for configuration, credentials, and sessions.
   when native compaction is unavailable or fails.
 - **`sessionDir`:** directory storing session JSONL files (`~/` expanded;
   relative paths resolve from process cwd; default `~/.vanora/sessions/`).
-  Project-level `sessionDir` applies after workspace trust.
+  Project-level `sessionDir` applies after workspace trust. When RPC opens a
+  session by path, edits stay in that file. New sessions, forks and clones
+  use the configured store for the current workspace.
 - **Queues and switches:** `steeringMode` / `followUpMode` (`all` or
   `one-at-a-time`), `compaction.enabled`, and `retry.enabled` are captured per
   session at creation and restored on resume/fork (changes to auto-compaction
@@ -362,6 +353,13 @@ directory for configuration, credentials, and sessions.
   order against authenticated models (first duplicate wins; unmatched patterns
   warn on stderr). `--models <patterns>` (comma-separated, repeatable) and
   `/scoped-models` update the same scope.
+- In `~/.vanora/models.json`, a model definition or `modelOverrides` entry can
+  include an integer `rank` and a short `label`. For example, give a draft model
+  `"rank": 3, "label": "draft"` so that a partial scope pattern prefers the
+  main model. Lower ranks take priority and the default is zero. An exact ID
+  still selects that model. Both `/model` and `/scoped-models` display
+  labels and include them in search. Filtering a manually ordered scope keeps
+  its saved order.
 
 ## Prompt templates
 

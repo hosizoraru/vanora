@@ -2,7 +2,7 @@
 
 `vanora serve` runs a single long-lived headless server hosting in-process async
 `AgentSession` workers (one per session). Work is serialized within each
-session while distinct sessions progress concurrently. Clients interact over
+session while distinct sessions progress concurrently. Peers communicate over
 HTTP(S) and WebSocket (`vanora::protocol`, protocol version `4`, subprotocol
 `vanora.v4`).
 
@@ -45,9 +45,9 @@ in **Advanced…** or `VANORA_RELAY_URL` on both machines. Set
   expires after five minutes, and **R** replaces it. When a device appears on
   the same screen, press **Enter** to approve or **Backspace** to decline.
   Core keeps the encrypted Relay tunnel open in the background until stopped.
-- **Client** — choose **Pair with a Relay host**, enter the code, and press
-  **Enter**. Vanora checks the code on the configured Relay with the client's
-  local credentials.
+- **Joining device** — choose **Pair with a Relay host**, enter the code, and press
+  **Enter**. Vanora checks the code on the configured Relay using the
+  joining device's credentials.
 - **Headless host** — `vanora remote-control pair --relay` prints the code.
   `vanora remote-control pending` shows the incoming request ID. Use
   `vanora remote-control approve <id>` or `vanora remote-control decline <id>`.
@@ -71,9 +71,9 @@ manual approval.
   TUI/terminal closes. Pairing displays a single-use 20-character code and QR
   code containing the address and code (5-minute TTL; press **C** to copy, **R**
   to rotate; redirecting CLI stdout emits the full invitation text).
-- **Client:** open `/remote` → **Pair with a LAN host**, enter the code (uses
+- **Joining device** — open `/remote` → **Pair with a LAN host**, enter the code (uses
   mDNS discovery) or paste the QR invitation link (connects directly — use this
-  when mDNS/multicast is blocked, such as over VPN). The client saves its
+  when mDNS/multicast is blocked, such as over VPN). The device saves its
   device credential and pins the host certificate. Reconnect via `/host` or
   `vanora --host <host-name>`.
 
@@ -155,7 +155,7 @@ In the source TUI:
   Keys: `Enter` attach/respond, `B` back, `C` cancel, `R` retry unconfirmed
   submission with the same ID, `M` send finished result to the source model.
 - `/host-task hosts`: display Host capacity.
-- `/host-task purpose <host> <description>`: record a client-side purpose label.
+- `/host-task purpose <host> <description>`: record a local purpose label.
 
 On the destination machine, `vanora remote-control tasks [id]` reads stored task
 records even while Core is offline. Unfinished tasks load as `interrupted` after
@@ -203,8 +203,8 @@ VANORA_PROVIDER=anthropic vanora serve --model <model-id> --tool-dir .
 ```
 
 - `--listen` defaults to `127.0.0.1:7717` (HTTP unless TLS is configured).
-  Non-loopback listeners require `--tls-cert` (PEM chain matching the client
-  hostname), `--tls-key`, and `VANORA_SERVER_TOKEN` (at least 32 visible ASCII
+  Non-loopback listeners require `--tls-cert` (PEM chain matching the
+  advertised hostname), `--tls-key`, and `VANORA_SERVER_TOKEN` (at least 32 visible ASCII
   characters). Enabling TLS on loopback serves HTTPS only.
 - If `VANORA_SERVER_TOKEN` is unset on loopback, Vanora generates a random token
   (written to the daemon discovery file, or printed once to a TTY stderr).
@@ -238,14 +238,14 @@ unfinished marker report `interrupted`.
 
 | Path | Contents |
 | --- | --- |
-| `~/.vanora/sessions/` (or `sessionDir`) | Session JSONL files with compact workspace checkpoints. |
+| `~/.vanora/sessions/` (or `sessionDir`) | Session JSONL conversation trees. |
 | `~/.vanora/state.sqlite` | Private Core state, including grants, paired hosts, Relay identity, Host task records, RPC request and run state, user trust decisions, Workflow history, and Team state. |
 | `~/.vanora/durable.sqlite` | Optional Durable task store. If it cannot be opened, `vanora serve` logs a warning and starts without `/v2/durable/*`. |
 | `~/.vanora/cache/cache.sqlite` | Rebuildable provider model catalogs and the last observed terminal palette. |
 
-Vanora imports legacy state and compacts saved workspace checkpoints when it
-opens a data directory with legacy state files. It also migrates legacy
-Workflow history when it opens a configured session directory. Close clients
+Vanora imports legacy state when it opens a data directory with legacy state
+files. It also migrates legacy
+Workflow history when it opens a configured session directory. Disconnect all peers
 and stop the old daemon before starting the new version. Migration retires
 legacy files after import and validation. It resumes on the next launch if
 interrupted.
@@ -255,17 +255,21 @@ Devices with legacy scoped credentials need to pair again. To migrate an
 offline data directory explicitly, use `vanora migrate --agent-dir DIR` and
 add `--sessions-dir DIR` for a separate session directory.
 
-### Rust client (`vanora::client`)
+### Remote sessions in Rust (`vanora::remote`)
+
+A session carries requests in both directions. For example, a peer can send a
+prompt, then receive an `interaction_request` for permission to run a tool and
+return the decision with `reply_interaction`.
 
 Add custom private CA roots (in addition to WebPKI/OS roots, preserving full
-hostname and chain verification) with `RemoteServerClient::with_additional_ca_pem`:
+hostname and chain verification) with `RemotePeer::with_additional_ca_pem`:
 
 ```rust,no_run
-use vanora::client::RemoteServerClient;
+use vanora::remote::RemotePeer;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ca_bundle = std::fs::read("/path/to/private-ca.pem")?;
-    let _client = RemoteServerClient::with_additional_ca_pem(
+    let _peer = RemotePeer::with_additional_ca_pem(
         "https://vanora.example:7717",
         "owner-or-session-grant-token",
         &ca_bundle,
@@ -277,20 +281,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 `RemoteSessionCoordinator` tracks one session, reconnecting with backoff while
 preserving the event cursor. Use `spawn` for a full snapshot (branches over 128
 entries populate `snapshot.flat_entries` with an empty `snapshot.tree.tree`), or
-`spawn_recent(client, session_id, after_cursor, 50)` to fetch a recent page and
-load older pages with `RemoteServerClient::session_history_before`.
+`spawn_recent(peer, session_id, after_cursor, 50)` to fetch a recent page and
+load older pages with `RemotePeer::session_history_before`.
 
 ```rust,no_run
-use vanora::client::{
-    RemoteServerClient, RemoteSessionConnectionStatus, RemoteSessionCoordinator,
+use vanora::remote::{
+    RemotePeer, RemoteSessionConnectionStatus, RemoteSessionCoordinator,
     RemoteSessionUpdate,
 };
 
 async fn read_remote_session(
-    client: RemoteServerClient,
+    peer: RemotePeer,
     session_id: String,
 ) -> anyhow::Result<()> {
-    let mut session = RemoteSessionCoordinator::spawn_recent(client, session_id, None, 50)?;
+    let mut session = RemoteSessionCoordinator::spawn_recent(peer, session_id, None, 50)?;
     while let Some(update) = session.next_update().await {
         match update {
             RemoteSessionUpdate::Snapshot(snapshot) => {
@@ -382,7 +386,7 @@ identity headers). Responses carry `protocolVersion: 4`.
 | `GET` | `/v2/sessions/{session_id}/snapshot/recent` | Owner, paired, matching grant | State, recent active-branch page, `recentHistory.olderBefore`, and `cursor`. |
 | `GET` | `/v2/sessions/{session_id}/history` | Owner, paired, matching grant | Ancestor page preceding `before={entry_id}`. |
 | `PATCH` | `/v2/sessions/{session_id}` | Owner, paired | Rename (`{"name":"…"}`). |
-| `DELETE` | `/v2/sessions/{session_id}` | Owner, paired | Delete saved session (`409 session_in_use` if clients/work remain). |
+| `DELETE` | `/v2/sessions/{session_id}` | Owner, paired | Delete saved session (`409 session_in_use` while peers are connected or work is pending). |
 | `GET` | `/v2/sessions/{session_id}/path-completions?prefix=…` | Owner, paired, `full` | Up to 20 workspace-relative `{ path, isDirectory }` completions. |
 | `GET` | `/v2/sessions/{session_id}/sandbox/status` | Owner, paired | Execution host readiness (`headline`, `markdown` and [`capabilities`](sandbox.md#sandbox-status)). |
 | `GET` / `PUT` | `/v2/sessions/{session_id}/project-plugin-trust` | Owner, paired | Read or save SHA-256 plugin trust (`409` on hash drift, `422` if unverified). |
@@ -458,8 +462,8 @@ source. Rust helpers: `create_session_with_request_id` and
   active leaf). Copied entries get new IDs without rebinding WebSockets (unlike
   WebSocket `fork`/`clone`).
 - **Export / import / share:** `GET …/export.html` downloads `vanora-session-<id>.html`
-  (works offline from the worker after restart; `RemoteServerClient::download_session_html`).
-  In remote TUI tabs, `/export [path]` downloads to the client (`.jsonl` uses
+  (works offline from the worker after restart; `RemotePeer::download_session_html`).
+  In remote TUI tabs, `/export [path]` downloads to the local computer (`.jsonl` uses
   `export.jsonl`), `/import <path>` uploads up to 32 MiB (`409` on
   existing/reserved/archived/deleted ID, `400` malformed, `413` oversized;
   recorded `cwd` must exist on the Core host), and [`/share`](session-sharing.md)
@@ -491,7 +495,7 @@ source. Rust helpers: `create_session_with_request_id` and
 
 ### Durable tasks
 
-Two version-1 workflows are built in (owner-only; `RemoteServerClient` exposes
+Two version-1 workflows are built in (owner-only; `RemotePeer` exposes
 matching wrappers using JSON values):
 
 - **`server.wait_for_signal`**: submit
@@ -525,7 +529,7 @@ different kind, input, or options returns `409`.
 `GET /v2/durable/conversations/{id}/entries` returns all entries without query
 params, or a forward page with `limit` (`1–200`, default `50`) and exclusive
 `after` (emitting `nextAfter` only when more entries exist). Pass `order=commit`
-(used by `RemoteServerClient::get_durable_conversation_entries_page`) to follow
+(used by `RemotePeer::get_durable_conversation_entries_page`) to follow
 commit order using opaque entry cursors; omitting `order` sorts by entry ID.
 Invalid pagination returns `400` (`durable_entries_invalid_limit`,
 `durable_entries_invalid_after`, `durable_entries_unknown_after`).
@@ -642,8 +646,7 @@ invalid fields return an uncorrelated `command: "parse"` failure.
 - **History & branching:** `new_session` (aborts work, optional `parentSession`,
   rebinds WS), `fork`, `clone` (both rebind WS), `set_entry_label` (emits
   `session_entry_label_changed`), `navigate_tree` (optional `summarize`,
-  `customInstructions`; emits `session_history_changed`), `undo`, `redo`
-  ([Undo and redo](json-mode.md#undo-and-redo)), `export_html` (optional
+  `customInstructions`; emits `session_history_changed`), `export_html` (optional
   `outputPath` ending in `.html`/`.htm`; parent directory must exist; writes on
   Core host; owner-only in writable non-task sessions).
 - **Reads & resources:** `get_state`, `get_messages` (optional `limit` `1–200`,
@@ -677,7 +680,7 @@ invalid fields return an uncorrelated `command: "parse"` failure.
   generated `requestId` private. The reference does not grant access or
   authority to answer. `interaction_response` remains accepted
   without RPC acknowledgment. Everyone receives `interaction_resolved` when
-  closed. Disconnecting all clients leaves pending interactions open until
+  closed. Disconnecting all peers leaves pending interactions open until
   resolved, cancelled by shutdown, or lost on crash.
 - **Teams, workflows, processes, and subagents:** (answered immediately even
   mid-run, except `send_team_message` which runs when the turn yields; see
@@ -709,7 +712,7 @@ Wrap retryable commands in `rpc_request` with a unique per-session `requestId`
 envelope):
 
 ```json
-{"type":"rpc_request","requestId":"client-generated-stable-key","command":{"type":"prompt","id":"connection-local-id","message":"Continue the task"}}
+{"type":"rpc_request","requestId":"peer-generated-stable-key","command":{"type":"prompt","id":"connection-local-id","message":"Continue the task"}}
 ```
 
 - Same `requestId` + same payload (ignoring command `id`) replays the cached
@@ -746,8 +749,11 @@ server-generated `runId` (shared by queued `steer`, `follow_up`, and
 `streamingBehavior` prompt items drained during that run). During generation,
 `steer` requests an interruption and starts another model request under
 the same `runId`. A `turn_end` with `message.stopReason` set to `steered`
-leaves the run active. Active tools and compaction finish before the next
-request. Use `follow_up` to wait until the current work finishes.
+leaves the run active. During tool execution, `steer` withdraws pending
+approvals and skips calls that have not started. `bash` can return a running
+session early, and `write_stdin` can stop waiting for output after sending
+input. Other active operations and compaction finish before the next request.
+Use `follow_up` to wait until the current work finishes.
 
 `compaction_start` and `compaction_end` add `compactionId`, `outcome`
 (`completed`, `skipped`, `aborted`, `failed`), and `commandId` (for manual
@@ -797,11 +803,11 @@ replayed events wrap as:
 
 Treat `cursor` as opaque and monotonic per in-memory worker (randomized base per
 worker). Reconnect with `?after=<cursor>` to replay missed events;
-`server_event_stream_ready` announces the starting cursor. All authorized client
+`server_event_stream_ready` announces the starting cursor. All authorized peer
 roles (`owner`, paired, `view`, `message`, `full`) receive session events.
 
 - **Liveness:** server and `RemoteSessionCoordinator` send WebSocket `Ping`
-  after 15 s idle and drop the socket after 30 s silence. Rust client timeouts:
+  after 15 s idle and drop the socket after 30 s silence. Rust transport timeouts:
   20 s WebSocket upgrade, 30 s idle HTTP read (applies end-to-end through Relay).
 - **Event journal & resync:** retains up to 256 records and 8 MiB in memory
   (256 KiB max per record). If a cursor is evicted, an event is oversized, the
@@ -809,7 +815,7 @@ roles (`owner`, paired, `view`, `message`, `full`) receive session events.
   interaction resolutions), the server emits `server_resync_required` followed
   by an authoritative snapshot of all currently pending `interaction_request`
   records (zero records if none are pending; racing live duplicates are
-  suppressed). Clients clear local pending interactions and reload state via
+  suppressed). Peers clear local pending interactions and reload state via
   snapshot or `get_messages` + `get_state`.
 - **Snapshot fields (`GET …/snapshot`):**
   - `entries` (flat append-ordered list of `{ id, parent_id, created_at_ms, kind, data }`) and `leafId`.

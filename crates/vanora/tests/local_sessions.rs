@@ -16,8 +16,8 @@ const MODEL: &str = "fixture-model";
 
 #[tokio::test]
 async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_credentials() {
-    use vanora::client::RemoteServerClient;
     use vanora::protocol::provider_auth::{LoginAuthType, LoginPrompt, ProviderAuthEvent};
+    use vanora::remote::RemotePeer;
 
     struct Daemon<'a>(&'a TestProject);
     impl Daemon<'_> {
@@ -94,8 +94,7 @@ async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_cred
         let mode = fs::metadata(&log_path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
-    let owner =
-        RemoteServerClient::new(&endpoint.url, endpoint.token).expect("configure Core client");
+    let owner = RemotePeer::new(&endpoint.url, endpoint.token).expect("configure Core peer");
 
     let model = newly_created_remote_model(&owner).await;
     assert_eq!(model["provider"], "anthropic");
@@ -162,7 +161,7 @@ fn official_relay_requests_vanora_login_without_relay_environment() -> anyhow::R
     Ok(())
 }
 
-async fn newly_created_remote_model(owner: &vanora::client::RemoteServerClient) -> Value {
+async fn newly_created_remote_model(owner: &vanora::remote::RemotePeer) -> Value {
     use vanora::protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
 
     let id = owner
@@ -960,43 +959,6 @@ async fn rpc_get_messages_returns_pi_agent_messages() {
 }
 
 #[tokio::test]
-async fn rpc_undo_and_redo_move_the_saved_session_cursor() {
-    let project = TestProject::new();
-    let store = project.store();
-    let session = create_session(&store, None);
-    let first = append_message(&store, session.id, "first");
-    let last = append_message(&store, session.id, "second");
-    let input = format!(
-        "{{\"type\":\"undo\",\"id\":\"undo\",\"options\":{{\"conversationOnly\":true}}}}\n{}\n{{\"type\":\"redo\",\"id\":\"redo\"}}\n{}\n",
-        json!({"type":"get_entries","id":"undone"}),
-        json!({"type":"get_entries","id":"redone"}),
-    );
-    let records = project
-        .rpc_records(&["--session", &session.id.to_string()], input.as_bytes())
-        .await;
-    assert_eq!(
-        rpc_response_with_id(&records, "undo")["data"]["prompt"]["text"],
-        "second"
-    );
-    assert_eq!(
-        rpc_response_with_id(&records, "undo")["data"]["status"],
-        "applied"
-    );
-    assert_eq!(
-        rpc_response_with_id(&records, "undone")["data"]["leafId"],
-        first.to_string()
-    );
-    assert_eq!(
-        rpc_response_with_id(&records, "redo")["data"]["status"],
-        "applied"
-    );
-    assert_eq!(
-        rpc_response_with_id(&records, "redone")["data"]["leafId"],
-        last.to_string()
-    );
-}
-
-#[tokio::test]
 async fn rpc_unknown_commands_return_the_request_id_and_command_name() {
     let project = TestProject::new();
     let response = project
@@ -1539,8 +1501,85 @@ async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
     child.kill().await.expect("stop the held RPC child");
 }
 
+// The normal fixture uses an explicit model and a static catalog. A router
+// needs to discover the preset and its template before selecting a model.
 #[tokio::test]
-async fn json_retries_a_disconnected_stream_without_replaying_partial_answers() -> anyhow::Result<()>
+async fn llama_cpp_discovers_the_router_before_the_first_request() -> anyhow::Result<()> {
+    use axum::{
+        Json, Router,
+        extract::Query,
+        http::HeaderMap,
+        routing::{get, post},
+    };
+    use std::collections::HashMap;
+
+    let project = TestProject::new();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let base = format!("http://{}/proxy/v1/", listener.local_addr()?);
+    let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new()
+        .route("/proxy/models", get(|headers: HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer fixture-key");
+            Json(json!({"data": [
+                {"id": "a/draft:q4", "source": "cache", "status": {"value": "unloaded"}},
+                {"id": "decision", "status": {"value": "loaded"},
+                    "architecture": {"output_modalities": ["decisions"]}},
+                {"id": "qwen", "source": "preset", "status": {"value": "sleeping",
+                    "args": ["--hf-repo-draft", "A/Draft", "-c", "8192"]}}
+            ]}))
+        }))
+        .route("/proxy/props", get(|Query(query): Query<HashMap<String, String>>| async move {
+            if query.is_empty() {
+                return Json(json!({"models_autoload": true}));
+            }
+            assert_eq!(query["model"], "qwen");
+            assert_eq!(query["autoload"], "false");
+            Json(json!({"chat_template_caps": {"reasoning_effort_levels": ["none", "high"]}}))
+        }))
+        .route("/proxy/v1/chat/completions", post(move |Json(request): Json<Value>| async move {
+            requests.send(request).unwrap();
+            ([("content-type", "text/event-stream")],
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+        }));
+    let (close, closed) = tokio::sync::oneshot::channel();
+    let router = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = closed.await;
+            })
+            .await
+    });
+    let result = tokio::process::Command::from(project.command())
+        .env("LLAMA_BASE_URL", base)
+        .env("LLAMA_API_KEY", "fixture-key")
+        .args([
+            "--mode",
+            "json",
+            "--provider",
+            "llama.cpp",
+            "--thinking",
+            "high",
+            "hello",
+        ])
+        .output()
+        .await?;
+    close.send(()).unwrap();
+    router.await??;
+    successful_stdout(result);
+    let request = received.try_recv()?;
+    assert_eq!(request["model"], "qwen");
+    assert_eq!(
+        request["chat_template_kwargs"],
+        json!({
+            "enable_thinking": true, "reasoning_effort": "high"
+        })
+    );
+    assert!(request.get("reasoning_effort").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn json_retries_interrupted_streams_without_replaying_partial_answers() -> anyhow::Result<()>
 {
     let project = TestProject::new();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -1548,7 +1587,7 @@ async fn json_retries_a_disconnected_stream_without_replaying_partial_answers() 
     fs::create_dir_all(project.1.join(".vanora"))?;
     fs::write(
         project.1.join(".vanora/settings.json"),
-        r#"{"retry":{"baseDelayMs":0,"maxRetries":2,"provider":{"maxRetries":0}}}"#,
+        r#"{"retry":{"baseDelayMs":0,"maxRetries":3,"provider":{"maxRetries":0}}}"#,
     )?;
     let mut command = tokio::process::Command::from(project.command());
     command
@@ -1570,10 +1609,14 @@ async fn json_retries_a_disconnected_stream_without_replaying_partial_answers() 
     // reach the session through different errors after the first text delta.
     let partial = "data: {\"choices\":[{\"delta\":{\"content\":\"discard-this\"}}]}\n\n";
     let truncated = format!("{partial}data: {{\"choices\":[");
+    let gateway = format!(
+        "{partial}data: {{\"error\":{{\"message\":\"upstream_error: upstream SSE stream failed\"}}}}\n\n"
+    );
     let complete = "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     for (body, length) in [
         (partial, partial.len() + 1),
         (truncated.as_str(), truncated.len()),
+        (gateway.as_str(), gateway.len()),
         (complete, complete.len()),
     ] {
         let (mut socket, _) = tokio::select! {
@@ -1595,12 +1638,125 @@ async fn json_retries_a_disconnected_stream_without_replaying_partial_answers() 
         .collect::<Result<Vec<_>, _>>()?;
     assert!(records.iter().any(|event| event["type"] == "auto_retry_end"
         && event["success"] == true
-        && event["attempt"] == 2));
+        && event["attempt"] == 3));
     let last_turn = records
         .iter()
         .rfind(|event| event["type"] == "turn_end")
         .unwrap();
     assert_eq!(last_turn["message"]["content"][0]["text"], "recovered");
+    Ok(())
+}
+
+// File tools run on the host, so shell sandbox tests cannot detect a policy
+// that fails to reach directory listings, recursive searches, or direct I/O.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[tokio::test]
+async fn host_file_tools_enforce_sandbox_policy() -> anyhow::Result<()> {
+    let project = TestProject::new();
+    let root = dunce::canonicalize(&project.0)?;
+    let config = project.1.join(".vanora");
+    vanora::runtime::workspace_trust::WorkspaceTrustStore::new(&config).set(&root, true)?;
+    fs::write(config.join("settings.json"), r#"{"toolExposure":"full"}"#)?;
+    let hidden = root.join("hidden");
+    let locked = root.join("locked.txt");
+    fs::create_dir(&hidden)?;
+    fs::write(hidden.join("record.txt"), "marker private")?;
+    fs::hard_link(hidden.join("record.txt"), root.join("link.txt"))?;
+    fs::write(&locked, "marker public")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(hidden.join("record.txt"), root.join("alias.txt"))?;
+    fs::write(
+        config.join("sandbox-policy.json"),
+        json!({"denyRead":[hidden],"denyWrite":[locked]}).to_string(),
+    )?;
+
+    let cases = [
+        ("direct", "read", json!({"path":"hidden/record.txt"}), true),
+        #[cfg(unix)]
+        ("alias", "read", json!({"path":"alias.txt"}), true),
+        ("link", "read", json!({"path":"link.txt"}), true),
+        ("list", "ls", json!({}), false),
+        ("find", "find", json!({"pattern":"*.txt"}), false),
+        ("grep", "grep", json!({"pattern":"marker"}), false),
+        ("readable", "read", json!({"path":"locked.txt"}), false),
+        (
+            "denied",
+            "write",
+            json!({"path":"locked.txt","content":"replaced"}),
+            true,
+        ),
+        (
+            "allowed",
+            "write",
+            json!({"path":"normal.txt","content":"saved"}),
+            false,
+        ),
+    ];
+    let calls = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name, args, _))| {
+            json!({"index":index,"id":id,"type":"function","function":{
+                "name":name,"arguments":args.to_string()
+            }})
+        })
+        .collect::<Vec<_>>();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let models = project.write_model_config_at(&format!("http://{}/v1", listener.local_addr()?));
+    let mut command = tokio::process::Command::from(project.command());
+    command
+        .env("VANORA_MODELS_PATH", models)
+        .args([
+            "--mode",
+            "json",
+            "--provider",
+            PROVIDER,
+            "--model",
+            MODEL,
+            "--permissions",
+            "ask-for-approval",
+            "Check project files",
+        ])
+        .kill_on_drop(true);
+    let output = command.output();
+    tokio::pin!(output);
+    for (delta, reason) in [
+        (json!({"tool_calls":calls}), "tool_calls"),
+        (json!({"content":"Done"}), "stop"),
+    ] {
+        let mut socket = tokio::select! {
+            result = listener.accept() => result?.0,
+            result = &mut output => panic!("prompt ended before {reason}: {:?}", result?),
+        };
+        read_fixture_request(&mut socket).await;
+        write_fixture_reply(&mut socket, delta, reason).await?;
+    }
+    let events = successful_stdout(output.await?)
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    for (id, _, _, denied) in cases {
+        let event = events
+            .iter()
+            .find(|event| event["type"] == "tool_execution_end" && event["toolCallId"] == id)
+            .unwrap_or_else(|| panic!("missing {id} result"));
+        assert_eq!(event["isError"], denied, "{event}");
+        let text = event["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("marker private"), "{event}");
+        if matches!(id, "list" | "find" | "grep") {
+            assert!(
+                text.contains("locked.txt")
+                    && !["hidden", "alias.txt", "link.txt"]
+                        .iter()
+                        .any(|name| text.contains(name)),
+                "{event}"
+            );
+        } else if id == "readable" {
+            assert!(text.contains("marker public"), "{event}");
+        }
+    }
+    assert_eq!(fs::read_to_string(locked)?, "marker public");
+    assert_eq!(fs::read_to_string(root.join("normal.txt"))?, "saved");
     Ok(())
 }
 
@@ -1626,7 +1782,7 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
         .set(&workspace, true)?;
     fs::write(
         home.join(".vanora/settings.json"),
-        r#"{"toolExposure":"full"}"#,
+        r#"{"toolExposure":"full","codemode":{"mode":"on","inlineBudget":32768}}"#,
     )?;
     let source = home.join("input");
     let output = home.join("output");
@@ -1652,6 +1808,21 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
         "sandboxPermissions":null,
         "additionalPermissions":null
     });
+    let pwd = |extra: Value| {
+        json!({
+            "command":"pwd",
+            "sandboxPermissions":"use_default",
+            "additionalPermissions":extra
+        })
+    };
+    let placeholders = json!({
+        "fileSystem":{"readRoots":[], "writeRoots":null},
+        "network":{"domains":[]}
+    });
+    let mut empty_request = copy.clone();
+    empty_request["additionalPermissions"] = placeholders.clone();
+    let mut inside = copy.clone();
+    inside["additionalPermissions"] = json!({"fileSystem":{"readRoots":[workspace]}});
     // A script discovers the same scope and needs its own approval even
     // when repeating an already approved command verbatim.
     let scripted = json!({"code": format!(
@@ -1685,6 +1856,33 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
     let cases = [
         ("approved", &copy, Some("allow_scoped_once"), None),
         ("ordinary", &follow_up, None, None),
+        ("empty", &pwd(json!({})), None, None),
+        ("placeholders", &pwd(placeholders), None, None),
+        (
+            "explicit-empty",
+            &empty_request,
+            None,
+            Some("invalid_request"),
+        ),
+        (
+            "unscoped",
+            &pwd(copy["additionalPermissions"].clone()),
+            None,
+            Some("invalid_request"),
+        ),
+        (
+            "unknown",
+            &pwd(json!({"fileSystem":{"roots":[]}})),
+            None,
+            Some("invalid_request"),
+        ),
+        (
+            "malformed",
+            &pwd(json!({"network":[]})),
+            None,
+            Some("invalid_request"),
+        ),
+        ("inside", &inside, None, Some("policy_denied")),
         ("denied", &scripted, Some("deny"), Some("approval_denied")),
         (
             "replaced",
@@ -1718,18 +1916,23 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
                     assert_eq!(roots[field]["anyOf"][0]["type"], "array");
                 }
                 assert!(extra.get("network").is_none());
-                let snapshot = request["messages"]
+                let (prompt, snapshot) = request["messages"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .filter(|message| message["role"] == "system")
                     .filter_map(|message| message["content"].as_str())
                     .find_map(|prompt| prompt.split_once("<sandbox_capabilities>"))
-                    .expect("system prompt with sandbox capabilities")
-                    .1
-                    .split_once("</sandbox_capabilities>")
-                    .unwrap()
-                    .0;
+                    .expect("system prompt with sandbox capabilities");
+                // The inline signature is built independently of the direct tool
+                // and the declaration returned by describeTool inside a script.
+                let (_, catalog) = prompt.split_once("<codemode>").expect("inline catalog");
+                let (catalog, _) = catalog.split_once("</codemode>").unwrap();
+                assert!(
+                    catalog.contains("additionalPermissions"),
+                    "missing inline resource schema"
+                );
+                let (snapshot, _) = snapshot.split_once("</sandbox_capabilities>").unwrap();
                 let capabilities: Value = serde_json::from_str(snapshot)?;
                 assert_eq!(
                     capabilities["requestable"],
@@ -1794,14 +1997,25 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
             let text = result["content"][0]["text"].as_str().unwrap();
             if let Some(code) = error {
                 assert!(text.contains(code), "{event}");
+                let detail = match id {
+                    "inside" => "use_default",
+                    "explicit-empty" => "at least one resource",
+                    "unscoped" => "with_additional_permissions",
+                    "unknown" => "additionalPermissions.fileSystem.roots",
+                    "malformed" => "additionalPermissions.network",
+                    _ => code,
+                };
+                assert!(text.contains(detail), "{event}");
                 assert!(!output.join("copy").exists());
                 assert!(!home.join("old-output/copy").exists());
             } else if id == "approved" {
                 assert_eq!(result["details"]["effectiveAdditionalPermissions"], scope);
                 assert_eq!(fs::read_to_string(output.join("copy"))?, "fixture data");
-            } else {
+            } else if id == "ordinary" {
                 assert!(text.contains("isolated"), "{event}");
                 fs::remove_file(output.join("copy"))?;
+            } else {
+                assert!(text.contains(workspace.to_str().unwrap()), "{event}");
             }
         }
         loop {

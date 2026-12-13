@@ -1,0 +1,883 @@
+//! The host resolves every requested resource before showing the approval.
+//! The resulting grant belongs to one executor and can only be consumed once.
+
+use super::*;
+use crate::runtime::{CancellationToken, permissions::SessionPermissions};
+use agent_sandbox::{NetworkTarget, ResourcePolicy, backend_name, platform_limitations};
+use anyhow::ensure;
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+pub(crate) const SCOPED: &str = "with_additional_permissions";
+
+/// An omitted ceiling permits a human to authorize a directory. An empty
+/// ceiling forbids all additional directories of that class.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
+struct HostPolicy {
+    read_roots: Option<Vec<PathBuf>>,
+    write_roots: Option<Vec<PathBuf>>,
+    deny_read: Vec<PathBuf>,
+    deny_write: Vec<PathBuf>,
+    network: Option<NetworkMode>,
+    domains: Vec<String>,
+}
+
+/// Parse resource names and types before policy lookup, without touching the host.
+#[derive(Default)]
+pub(crate) struct AdditionalPermissions {
+    read_roots: Vec<PathBuf>,
+    write_roots: Vec<PathBuf>,
+    domains: Vec<NetworkTarget>,
+}
+
+impl AdditionalPermissions {
+    pub(crate) fn parse(extra: &Value) -> Result<Option<Self>> {
+        if extra.is_null() {
+            return Ok(None);
+        }
+        let groups = extra
+            .as_object()
+            .context("additionalPermissions must be an object")?;
+        let mut request = Self::default();
+        for (group, value) in groups {
+            let path = format!("additionalPermissions.{group}");
+            ensure!(
+                matches!(group.as_str(), "fileSystem" | "network"),
+                "unknown field {path}"
+            );
+            if value.is_null() {
+                continue;
+            }
+            let fields = value
+                .as_object()
+                .with_context(|| format!("{path} must be an object"))?;
+            for (name, list) in fields {
+                let field = format!("{path}.{name}");
+                match (group.as_str(), name.as_str()) {
+                    ("fileSystem", "readRoots") => {
+                        request.read_roots = resource_list(list, &field)?
+                    }
+                    ("fileSystem", "writeRoots") => {
+                        request.write_roots = resource_list(list, &field)?
+                    }
+                    ("network", "domains") => {
+                        let domains = resource_list::<String>(list, &field)?;
+                        request.domains = targets(&domains).context(field)?;
+                    }
+                    _ => bail!("unknown field {field}"),
+                }
+            }
+        }
+        let empty = request.read_roots.is_empty()
+            && request.write_roots.is_empty()
+            && request.domains.is_empty();
+        Ok((!empty).then_some(request))
+    }
+}
+
+fn resource_list<'a, T: From<&'a str>>(list: &'a Value, field: &str) -> Result<Vec<T>> {
+    if list.is_null() {
+        return Ok(Vec::new());
+    }
+    list.as_array()
+        .with_context(|| format!("{field} must be an array of strings"))?
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            item.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(T::from)
+                .with_context(|| format!("{field}[{i}] must be a non-empty string"))
+        })
+        .collect()
+}
+
+fn targets(domains: &[String]) -> Result<Vec<NetworkTarget>> {
+    let mut result = Vec::new();
+    for domain in domains {
+        let (host, port) = domain.split_once(':').unwrap_or((domain, "443"));
+        let port = port
+            .parse::<u16>()
+            .context("invalid_request: expected a nonzero TCP port")?;
+        ensure!(
+            port != 0
+                && host.is_ascii()
+                && host.len() <= 253
+                && host.contains('.')
+                && host.parse::<std::net::IpAddr>().is_err()
+                && host.split('.').all(|label| !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')),
+            "invalid_request: expected an exact DNS name with an optional port"
+        );
+        result.push(NetworkTarget {
+            host: host.to_ascii_lowercase(),
+            port,
+        });
+    }
+    result.sort();
+    result.dedup();
+    Ok(result)
+}
+
+fn within(path: &Path, root: &Path) -> bool {
+    windows::path_is_within(path, root)
+}
+
+fn overlap(a: &Path, b: &Path) -> bool {
+    within(a, b) || within(b, a)
+}
+
+fn normalize_directory(path: &Path) -> Result<PathBuf> {
+    ensure!(
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+            && path
+                .to_str()
+                .is_some_and(|s| !s.contains(['*', '?']) && !s.chars().any(char::is_control)),
+        "invalid_request: directory paths must be absolute without wildcards or '..'"
+    );
+    let resolved = dunce::canonicalize(path)
+        .with_context(|| format!("invalid_request: cannot resolve {}", path.display()))?;
+    ensure!(
+        resolved.is_dir() && resolved.parent().is_some(),
+        "invalid_request: expected an existing non-root directory"
+    );
+    let home = home_dir().context("cannot establish the host home directory")?;
+    let home = dunce::canonicalize(&home).unwrap_or(home);
+    ensure!(
+        !within(&home, &resolved)
+            && !crate::runtime::privacy::is_privacy_protected_path(&resolved)
+            && ![
+                ".vanora",
+                ".ssh",
+                ".aws",
+                ".azure",
+                ".gnupg",
+                ".kube",
+                ".docker",
+                ".config",
+                ".cargo/credentials",
+                ".cargo/credentials.toml",
+                ".git-credentials"
+            ]
+            .iter()
+            .any(|name| overlap(&resolved, &home.join(name)))
+            && !crate::runtime::explicit_agent_dir().is_some_and(|agent| overlap(
+                &resolved,
+                &dunce::canonicalize(&agent).unwrap_or(agent)
+            )),
+        "policy_denied: personal data and host credentials cannot be granted"
+    );
+    Ok(resolved)
+}
+
+fn normalize_roots(roots: &mut Vec<PathBuf>, ceiling: Option<&[PathBuf]>) -> Result<()> {
+    for root in roots.iter_mut() {
+        *root = normalize_directory(root)?;
+        if let Some(allowed) = ceiling {
+            ensure!(
+                allowed.iter().any(|base| within(root, base)),
+                "policy_denied: {} is outside the host policy",
+                root.display()
+            );
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    Ok(())
+}
+
+#[cfg(windows)]
+fn file_information(
+    file: &std::fs::File,
+) -> Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file holds the handle open and info is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(info)
+}
+
+/// A directory handle keeps the approved object alive even if its name is
+/// moved. Compare the new lookup with that object immediately before launch.
+#[derive(Debug)]
+struct Directory {
+    path: PathBuf,
+    handle: std::fs::File,
+}
+
+impl Directory {
+    fn open(path: &Path) -> Result<Self> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            };
+            options
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        }
+        let handle = options
+            .open(path)
+            .with_context(|| format!("cannot bind directory {}", path.display()))?;
+        ensure!(
+            handle.metadata()?.is_dir(),
+            "grant_expired: directory replaced"
+        );
+        Ok(Self {
+            path: path.to_path_buf(),
+            handle,
+        })
+    }
+
+    fn check(&self) -> Result<()> {
+        let current = Self::open(&self.path)?;
+        #[cfg(unix)]
+        let identity = |file: &std::fs::File| -> Result<_> {
+            use std::os::unix::fs::MetadataExt;
+            let m = file.metadata()?;
+            Ok((m.dev(), m.ino()))
+        };
+        #[cfg(windows)]
+        let identity = |file: &std::fs::File| -> Result<_> {
+            let info = file_information(file)?;
+            Ok((
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+            ))
+        };
+        #[cfg(any(unix, windows))]
+        ensure!(
+            identity(&self.handle)? == identity(&current.handle)?,
+            "grant_expired: directory identity changed"
+        );
+        ensure!(
+            dunce::canonicalize(&current.path)? == self.path,
+            "grant_expired: directory alias changed"
+        );
+        Ok(())
+    }
+}
+
+fn read_policy_file(path: &Path, workspace: &Path) -> Result<Option<Vec<u8>>> {
+    let metadata = match path.symlink_metadata() {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    ensure!(
+        metadata.is_file() && !within(&dunce::canonicalize(path)?, workspace),
+        "policy_denied: sandbox policy must be a regular file outside the workspace"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            metadata.nlink() == 1 && metadata.mode() & 0o022 == 0,
+            "policy_denied: insecure sandbox policy file"
+        );
+    }
+    Ok(Some(std::fs::read(path)?))
+}
+
+fn read_host_policy(settings: &Path, workspace: &Path) -> Result<(HostPolicy, Option<Vec<u8>>)> {
+    let path = settings.with_file_name("sandbox-policy.json");
+    let Some(bytes) = read_policy_file(&path, workspace)? else {
+        return Ok((HostPolicy::default(), None));
+    };
+    let policy: HostPolicy =
+        serde_json::from_slice(&bytes).context("invalid sandbox-policy.json")?;
+    for path in policy.deny_read.iter().chain(&policy.deny_write) {
+        ensure!(
+            path.is_absolute()
+                && path.parent().is_some()
+                && !path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                && !dunce::simplified(path)
+                    .to_string_lossy()
+                    .contains(['*', '?']),
+            "policy_denied: expected an exact absolute path in sandbox-policy.json"
+        );
+    }
+    Ok((policy, Some(bytes)))
+}
+
+/// Host file tools retain these restrictions even if the command backend
+/// cannot start. A command's extra roots never change the file tool policy.
+#[derive(Debug, Default)]
+pub(crate) struct FileDenials {
+    read: Vec<PathBuf>,
+    write: Vec<PathBuf>,
+}
+
+impl FileDenials {
+    pub(crate) fn load(workspace: &Path) -> Result<Self> {
+        if OS_SANDBOX_DISABLED {
+            return Ok(Self::default());
+        }
+        let Ok(paths) = SandboxPaths::from_environment() else {
+            return Ok(Self::default());
+        };
+        let (policy, _) = read_host_policy(paths.selected()?, workspace)?;
+        let mut rules = Self {
+            read: policy.deny_read,
+            write: policy.deny_write,
+        };
+        for paths in [&mut rules.read, &mut rules.write] {
+            for i in 0..paths.len() {
+                let resolved = crate::runtime::privacy::canonicalize_best_effort(&paths[i])
+                    .context("policy_denied: cannot resolve protected path")?;
+                if resolved != paths[i] {
+                    paths.push(resolved);
+                }
+            }
+        }
+        Ok(rules)
+    }
+
+    pub(crate) fn check_read(&self, path: &Path) -> Result<()> {
+        self.check(path, false)
+    }
+
+    pub(crate) fn check_write(&self, path: &Path) -> Result<()> {
+        self.check(path, true)
+    }
+
+    fn covers(denied: &Path, path: &Path) -> bool {
+        // Only fold names for denials. Applying this to a grant would widen
+        // it on a case-sensitive volume.
+        #[cfg(target_os = "macos")]
+        {
+            use unicode_normalization::UnicodeNormalization;
+            let fold = |p: &Path| {
+                PathBuf::from(p.to_string_lossy().nfd().collect::<String>().to_lowercase())
+            };
+            fold(path).starts_with(fold(denied))
+        }
+        #[cfg(windows)]
+        {
+            within(path, denied)
+                || path.file_name().is_some_and(|name| {
+                    name.to_string_lossy()
+                        .split_once(':')
+                        .is_some_and(|(file, _)| within(&path.with_file_name(file), denied))
+                })
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        path.starts_with(denied)
+    }
+
+    fn check(&self, path: &Path, write: bool) -> Result<()> {
+        let writes = if write { self.write.as_slice() } else { &[] };
+        if self.read.is_empty() && writes.is_empty() {
+            return Ok(());
+        }
+        let resolved = crate::runtime::privacy::canonicalize_best_effort(path)
+            .context("policy_denied: cannot resolve file tool path")?;
+        ensure!(
+            !self
+                .read
+                .iter()
+                .chain(writes)
+                .any(|denied| Self::covers(denied, path) || Self::covers(denied, &resolved)),
+            "access denied by host policy: {}",
+            path.display()
+        );
+        // Another name for a file may be inside a hidden directory. A path
+        // comparison alone cannot authorize a multiply linked file.
+        match resolved.metadata() {
+            Ok(meta) if meta.is_file() => {
+                #[cfg(unix)]
+                ensure!(
+                    std::os::unix::fs::MetadataExt::nlink(&meta) == 1,
+                    "access denied by host policy: ambiguous hard link"
+                );
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    let file = std::fs::OpenOptions::new().access_mode(0).open(&resolved)?;
+                    ensure!(
+                        file_information(&file)?.nNumberOfLinks == 1,
+                        "access denied by host policy: ambiguous hard link"
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+}
+
+fn host_layout() -> agent_sandbox::HostLayout {
+    agent_sandbox::HostLayout::new(".vanora", "vanora/sandbox")
+        .expect("valid Vanora sandbox layout")
+}
+
+fn host_configuration(config: &SandboxExecutorConfig) -> Result<(HostPolicy, String)> {
+    let mut digest = Sha256::new();
+    let (policy, policy_bytes) = read_host_policy(&config.settings_file, &config.workspace_root)?;
+    if let Some(bytes) = read_policy_file(&config.settings_file, &config.workspace_root)? {
+        digest.update(b"sandbox.json");
+        digest.update(Sha256::digest(&bytes));
+        let current: SandboxSettings = serde_json::from_slice(&bytes)?;
+        ensure!(
+            current.enabled == config.settings.enabled
+                && current.tool_roots == config.settings.tool_roots
+                && current.requested_network() == config.settings.requested_network(),
+            "grant_expired: reload sandbox settings"
+        );
+    }
+    if let Some(version) = host_layout().policy_version()? {
+        digest.update(version);
+    }
+    if let Some(bytes) = policy_bytes {
+        digest.update(b"sandbox-policy.json");
+        digest.update(Sha256::digest(&bytes));
+    }
+    use std::fmt::Write;
+    let mut version = String::with_capacity(64);
+    for byte in digest.finalize() {
+        write!(version, "{byte:02x}")?;
+    }
+    Ok((policy, version))
+}
+
+/// A single resolved policy per executor. A pool belongs to just this authority.
+#[derive(Debug)]
+pub struct SandboxAuthority {
+    pub(super) config: SandboxExecutorConfig,
+    pub(super) resources: ResourcePolicy,
+    policy: HostPolicy,
+    pub(crate) version: String,
+    ceiling: NetworkMode,
+    has_proxy_destinations: bool,
+    workspace: Directory,
+}
+
+impl std::ops::Deref for SandboxAuthority {
+    type Target = SandboxExecutorConfig;
+    fn deref(&self) -> &Self::Target {
+        &self.config
+    }
+}
+
+impl SandboxAuthority {
+    pub(super) fn resolve(mut config: SandboxExecutorConfig) -> Result<Self> {
+        ensure!(
+            config.workspace_root.is_absolute(),
+            "sandbox workspace must be an absolute path"
+        );
+        config.ensure_enabled()?;
+        config.workspace_root = dunce::canonicalize(&config.workspace_root)?;
+        let workspace = Directory::open(&config.workspace_root)?;
+        let (mut policy, version) = host_configuration(&config)?;
+        for roots in [&mut policy.read_roots, &mut policy.write_roots]
+            .into_iter()
+            .flatten()
+        {
+            normalize_roots(roots, None)?;
+        }
+        let mut resources = ResourcePolicy {
+            layout: host_layout(),
+            managed_checkout: config
+                .managed_checkout
+                .as_ref()
+                .map(dunce::canonicalize)
+                .transpose()?,
+            deny_read: policy.deny_read.clone(),
+            deny_write: policy.deny_write.clone(),
+            ..Default::default()
+        };
+        let home = home_dir().context("HOME or USERPROFILE must be an absolute path")?;
+        for root in &config.settings.tool_roots {
+            resources
+                .tool_roots
+                .push(normalize_directory(&windows::expand_home(root, &home))?);
+        }
+        #[cfg(windows)]
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let git = PathBuf::from(local).join(r"Programs\Git");
+            if crate::runtime::tool_shell::tool_shell().program() == git.join(r"bin\bash.exe")
+                && !resources.tool_roots.iter().any(|root| within(&git, root))
+            {
+                resources.tool_roots.push(normalize_directory(&git)?);
+            }
+        }
+        let requested = config.settings.requested_network();
+        let destinations = targets(&policy.domains)?;
+        let limits = SandboxConfig::new(&config.workspace_root)
+            .read_only(config.settings.mode == SandboxMode::ReadOnly)
+            .resources(resources.clone())
+            .network_limits(policy.network, &destinations, requested)?;
+        if requested == NetworkMode::ProxyOnly {
+            resources.domains = destinations;
+        }
+        Ok(Self {
+            config,
+            resources,
+            policy,
+            version,
+            ceiling: limits.ceiling,
+            has_proxy_destinations: limits.has_proxy_destinations,
+            workspace,
+        })
+    }
+
+    pub(super) fn verify(&self) -> Result<()> {
+        self.workspace.check()?;
+        ensure!(
+            host_configuration(self)?.1 == self.version,
+            "grant_expired: sandbox policy changed, reload the session"
+        );
+        Ok(())
+    }
+
+    fn allows_domains(&self) -> bool {
+        self.ceiling == NetworkMode::ProxyOnly
+            && self.settings.requested_network() != NetworkMode::Unrestricted
+            && self
+                .settings
+                .network
+                .as_ref()
+                .is_none_or(|network| network.mode != NetworkMode::Offline)
+            && self.has_proxy_destinations
+    }
+
+    pub(super) fn host_capabilities(&self) -> Value {
+        self.capabilities(self.settings.mode, Requestable::default())
+    }
+
+    fn capabilities(&self, mode: SandboxMode, requestable: Requestable) -> Value {
+        let mut limitations = Vec::new();
+        let domains = self.allows_domains();
+        if !domains {
+            limitations.push(
+                "Scoped proxy access is unavailable under the current backend or network policy.",
+            );
+        }
+        limitations.extend_from_slice(platform_limitations());
+        json!({
+            "backend": backend_name(), "policyVersion":self.version,
+            "supported": {"readRoots":true, "writeRoots":true, "domains":domains, "offline":true,
+                          "unrestricted": self.ceiling == NetworkMode::Unrestricted, "privateTemp":true},
+            "requestable":requestable,
+            "effective":{"mode":mode, "network":self.settings.requested_network(), "toolRootCount":self.resources.tool_roots.len()},
+            "limitations":limitations
+        })
+    }
+
+    pub(super) fn sdk_config(
+        &self,
+        mode: SandboxMode,
+        resources: &ResourcePolicy,
+    ) -> Result<SandboxConfig> {
+        ensure!(
+            mode != SandboxMode::DangerFullAccess && !OS_SANDBOX_DISABLED,
+            "sandbox_unavailable: expected a restricted desktop session"
+        );
+        let config = SandboxConfig::new(&self.workspace_root)
+            .read_only(mode == SandboxMode::ReadOnly)
+            .resources(resources.clone());
+        Ok(config)
+    }
+
+    pub(super) fn probe(&self, mode: SandboxMode) -> Result<()> {
+        Sandbox::probe(&self.sdk_config(mode, &self.resources)?)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Requestable {
+    pub read_roots: bool,
+    pub write_roots: bool,
+    pub domains: bool,
+}
+
+impl SessionPermissions {
+    pub(crate) fn sandbox_capabilities(&self, interactive: bool) -> Option<Value> {
+        let mode = self.effective_sandbox_mode();
+        if mode == SandboxMode::DangerFullAccess {
+            return None;
+        }
+        if self.sandbox_refusal.is_some() {
+            return Some(json!({
+                "backend":backend_name(), "policyVersion":null,
+                "supported":{"readRoots":false,"writeRoots":false,"domains":false,"offline":false,
+                    "unrestricted":false,"privateTemp":false},
+                "requestable":Requestable::default(),
+                "effective":{"mode":mode,"network":null,"toolRootCount":0},
+                "limitations":["Sandbox unavailable. Restricted commands cannot start."]
+            }));
+        }
+        let host = self.sandbox_authority.as_ref()?;
+        let requestable = if interactive {
+            self.requestable()
+        } else {
+            Requestable::default()
+        };
+        Some(host.capabilities(mode, requestable))
+    }
+
+    /// A catalog can survive several changes of mode during the same turn.
+    /// Remove the previous grant shape before adding the current one.
+    pub(crate) fn apply_sandbox_tools(
+        &self,
+        specs: &mut [crate::runtime::model::ToolSpec],
+        interactive: bool,
+    ) {
+        let Some(bash) = specs.iter_mut().find(|spec| spec.name == "bash") else {
+            return;
+        };
+        let Some(props) = bash.input_schema["properties"].as_object_mut() else {
+            return;
+        };
+        props.remove("additionalPermissions");
+        let Some(modes) = props
+            .get_mut("sandboxPermissions")
+            .and_then(|v| v["enum"].as_array_mut())
+        else {
+            return;
+        };
+        modes.retain(|v| v != SCOPED);
+        let allowed = self.requestable();
+        if !interactive || !(allowed.read_roots || allowed.write_roots || allowed.domains) {
+            return;
+        }
+        modes.push(json!(SCOPED));
+        let mut resources = json!({});
+        if allowed.read_roots || allowed.write_roots {
+            let mut fs = json!({});
+            let roots = json!({"type":"array","items":{"type":"string","minLength":1},
+                "description":"Absolute paths of existing directories outside the workspace."});
+            if allowed.read_roots {
+                fs["readRoots"] = roots.clone();
+            }
+            if allowed.write_roots {
+                fs["writeRoots"] = roots;
+            }
+            resources["fileSystem"] =
+                json!({"type":"object","properties":fs,"additionalProperties":false});
+        }
+        if allowed.domains {
+            resources["network"] = json!({"type":"object","additionalProperties":false,
+                "properties":{"domains":{"type":"array","items":{"type":"string","minLength":1},
+                    "description":"Exact DNS names, optionally with a port. Defaults to port 443."}}});
+        }
+        props.insert("additionalPermissions".to_owned(),json!({"type":"object",
+            "description":"Omit for ordinary calls (null in strict mode). Only with_additional_permissions accepts resources: specify at least one and give a non-empty justification. Omit prefixRule and desktopSessionId.",
+            "properties":resources,"additionalProperties":false}));
+    }
+
+    pub(crate) fn requestable(&self) -> Requestable {
+        let Some(host) = self.sandbox_authority.as_ref() else {
+            return Requestable::default();
+        };
+        if !self.sandbox_active
+            || !host.workspace_trusted
+            || self.host_task_checkout.is_some()
+            || self.multi_user_privacy
+            || self.plan.is_active()
+            || !self.effective_axes().approval.asks_for_approval()
+            || self.effective_sandbox_mode() == SandboxMode::DangerFullAccess
+        {
+            return Requestable::default();
+        }
+        Requestable {
+            read_roots: host
+                .policy
+                .read_roots
+                .as_ref()
+                .is_none_or(|v| !v.is_empty()),
+            write_roots: self.effective_sandbox_mode() == SandboxMode::WorkspaceWrite
+                && host
+                    .policy
+                    .write_roots
+                    .as_ref()
+                    .is_none_or(|v| !v.is_empty()),
+            domains: host.allows_domains(),
+        }
+    }
+}
+
+/// Constructed only by the approval gate. The handle never crosses the tool
+/// protocol or enters the reusable session approval cache.
+#[derive(Debug)]
+pub struct ScopedGrant {
+    authority: Arc<SandboxAuthority>,
+    pub(super) resources: ResourcePolicy,
+    directories: Vec<Directory>,
+    requested_domains: Vec<NetworkTarget>,
+    command: String,
+    mode: SandboxMode,
+    pub(super) lifetime: CancellationToken,
+    used: AtomicBool,
+}
+
+impl ScopedGrant {
+    pub(crate) fn prepare(
+        command: String,
+        additional: AdditionalPermissions,
+        root: &Path,
+        permissions: &SessionPermissions,
+    ) -> Result<Self> {
+        let mut read = additional.read_roots;
+        let mut write = additional.write_roots;
+        let domains = additional.domains;
+        let allowed = permissions.requestable();
+        ensure!(
+            read.is_empty() || allowed.read_roots,
+            "policy_denied: additional read roots unavailable"
+        );
+        ensure!(
+            write.is_empty() || allowed.write_roots,
+            "policy_denied: additional write roots unavailable"
+        );
+        ensure!(
+            domains.is_empty() || allowed.domains,
+            "capability_unavailable: scoped proxy access unavailable"
+        );
+        let authority = permissions
+            .sandbox_authority
+            .clone()
+            .context("sandbox_unavailable")?;
+        let mode = permissions.effective_sandbox_mode();
+        ensure!(
+            dunce::canonicalize(root)? == authority.workspace_root,
+            "policy_denied: different workspace"
+        );
+        authority.verify()?;
+        normalize_roots(&mut read, authority.policy.read_roots.as_deref())?;
+        normalize_roots(&mut write, authority.policy.write_roots.as_deref())?;
+        let mut resources = authority.resources.clone();
+        for path in read.iter().chain(&write) {
+            ensure!(
+                !within(path, &authority.workspace_root),
+                "policy_denied: {} is already inside the workspace; set sandboxPermissions=use_default and omit additionalPermissions",
+                path.display()
+            );
+            ensure!(
+                !within(&authority.workspace_root, path),
+                "policy_denied: {} contains the workspace; request only a directory outside it",
+                path.display()
+            );
+            ensure!(
+                !overlap(path, &authority.settings_file)
+                    && !resources
+                        .deny_read
+                        .iter()
+                        .any(|denied| overlap(path, denied)),
+                "policy_denied: directory overlaps a protected resource"
+            );
+        }
+        for path in &write {
+            ensure!(
+                !resources
+                    .tool_roots
+                    .iter()
+                    .chain(&read)
+                    .chain(&resources.deny_write)
+                    .any(|other| overlap(path, other)),
+                "policy_denied: write root overlaps a read-only resource"
+            );
+        }
+        let directories = read
+            .iter()
+            .chain(&write)
+            .map(|path| Directory::open(path))
+            .collect::<Result<Vec<_>>>()?;
+        resources.read_roots = read;
+        resources.write_roots = write;
+        if !domains.is_empty() {
+            if !authority.policy.domains.is_empty() {
+                let allowed = targets(&authority.policy.domains)?;
+                ensure!(
+                    domains.iter().all(|domain| allowed.contains(domain)),
+                    "policy_denied: proxy target outside host policy"
+                );
+            }
+            resources.domains.clone_from(&domains);
+        }
+        Sandbox::probe(&authority.sdk_config(mode, &resources)?).context(
+            "sandbox_unavailable: cannot start the sandbox with the requested resources",
+        )?;
+        Ok(Self {
+            authority,
+            resources,
+            directories,
+            requested_domains: domains,
+            command,
+            mode,
+            lifetime: permissions.approval_lifetime.clone(),
+            used: AtomicBool::new(false),
+        })
+    }
+
+    // The host's default proxy destinations are not part of a directory request.
+    pub(crate) fn additional_permissions(&self) -> Value {
+        json!({
+            "fileSystem":{"readRoots":self.resources.read_roots,"writeRoots":self.resources.write_roots},
+            "network":{"domains":self.requested_domains.iter().map(|v| format!("{}:{}",v.host,v.port)).collect::<Vec<_>>()}
+        })
+    }
+
+    pub(crate) fn approval_input(&self, input: &Value) -> Value {
+        let mut input = input.clone();
+        input["additionalPermissions"] = self.additional_permissions();
+        input["approvalScope"] = json!({"workspace":self.authority.workspace_root, "host": std::env::consts::OS,
+            "backend": backend_name(), "policyVersion": self.authority.version, "mode":self.mode});
+        input
+    }
+
+    pub(super) fn consume(
+        &self,
+        authority: &SandboxAuthority,
+        mode: SandboxMode,
+        command: &str,
+        cwd: &ToolPath,
+    ) -> Result<()> {
+        ensure!(
+            std::ptr::eq(authority, &*self.authority)
+                && self.command == command
+                && mode == self.mode
+                && dunce::canonicalize(cwd.as_str())? == authority.workspace_root
+                && !self.lifetime.is_cancelled()
+                && !self.used.swap(true, Ordering::AcqRel),
+            "grant_expired: scoped authorization is stale or already consumed"
+        );
+        self.verify()
+    }
+
+    pub(super) fn verify(&self) -> Result<()> {
+        self.authority.verify()?;
+        ensure!(
+            !self.lifetime.is_cancelled(),
+            "grant_expired: session permissions changed"
+        );
+        for dir in &self.directories {
+            dir.check()?;
+        }
+        Ok(())
+    }
+}

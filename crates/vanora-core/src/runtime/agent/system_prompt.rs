@@ -1,0 +1,147 @@
+//! System prompt construction and instructions for the visible tools.
+
+use std::sync::OnceLock;
+
+use super::RequestTools;
+use crate::runtime::{permissions::SessionPermissions, provider::ProviderClient};
+
+/// The default system prompt before its sentence about the shell.
+const SYSTEM_PROMPT_BEFORE_SHELL: &str = concat!(
+    "You are Vanora, a coding agent. Inspect the working tree to understand the requested outcome. ",
+    "For a bug fix, identify the condition valid behavior requires and the earliest point where the program can violate it. ",
+    "A complete fix restores that condition across affected paths and preserves valid behavior. Its scope follows from that condition. ",
+    "Verification uses the same regression test throughout: it fails for the reported defect before the fix, passes with the fix, ",
+    "and fails for the same reason when only the fix is removed. For any change, report the outcome, the evidence observed and any verification still missing. ",
+    "Relative paths resolve from the working directory.",
+);
+
+/// The default system prompt after its sentence about the shell.
+const SYSTEM_PROMPT_AFTER_SHELL: &str = concat!(
+    "Track the user's outstanding requests across turns. Respect permission decisions ",
+    "and do not retry a denied side effect through another tool.",
+);
+
+const NO_IDLE_WAITING: &str = concat!(
+    "Use tools for work that advances the request. Do not issue sleep commands, timed wait ",
+    "actions, or repeated status queries just to pass time. If you have no useful action ",
+    "this turn, return control.",
+);
+
+/// Render the selected identity at request time. A shared base prompt can outlive
+/// model switches or be inherited by a subagent with a different provider.
+pub(crate) fn append_model_identity(prompt: &mut String, provider: &ProviderClient) {
+    let (provider_id, _, model_id) = provider.history_identity();
+    prompt.push_str("\n\n<model provider=\"");
+    prompt.push_str(&escape_xml_attribute(provider_id));
+    prompt.push_str("\" id=\"");
+    prompt.push_str(&escape_xml_attribute(model_id));
+    prompt.push_str("\" />");
+}
+
+pub(crate) fn model_system_prompt(
+    base: &str,
+    visible_tools: &RequestTools,
+    provider: &ProviderClient,
+) -> String {
+    let has = |name| visible_tools.specs.iter().any(|tool| tool.name == name);
+    let delegation = has("agent") || has("workflow") || has("list_agents");
+    let mut prompt = if delegation {
+        base.to_owned()
+    } else {
+        crate::runtime::subagents::strip_subagent_catalog(base)
+    };
+    if base.starts_with(default_system_prompt()) && has("tool_search") {
+        prompt.push_str("\n\nThe session catalog describes additional capabilities, including different ways to carry out parts of a request. Matching deferred tools become callable on the next model request.");
+    }
+    if has("codemode") && !visible_tools.codemode_prompt.is_empty() {
+        prompt.push_str("\n\n<codemode>\n");
+        prompt.push_str(&visible_tools.codemode_prompt);
+        prompt.push_str("\n</codemode>");
+    }
+    if has(crate::runtime::html_preview::TOOL_NAME) {
+        prompt.push_str("\n\n");
+        prompt.push_str(crate::runtime::html_preview::VISUALIZE_SKILL);
+    }
+    prompt.push_str("\n\n");
+    prompt.push_str(NO_IDLE_WAITING);
+    append_model_identity(&mut prompt, provider);
+    prompt
+}
+
+/// Keep the model's permissions in sync with the shell schema. The snapshot
+/// contains capability flags, not the host's lists of private paths.
+pub(crate) fn append_sandbox_capabilities(
+    prompt: &mut String,
+    permissions: &SessionPermissions,
+    interactive: bool,
+) {
+    let Some(snapshot) = permissions.sandbox_capabilities(interactive) else {
+        return;
+    };
+    prompt.push_str("\n\n<sandbox_capabilities>");
+    prompt.push_str(&snapshot.to_string());
+    prompt.push_str("</sandbox_capabilities>");
+    if snapshot["requestable"]
+        .as_object()
+        .is_some_and(|flags| flags.values().any(|enabled| enabled == true))
+    {
+        prompt.push_str(
+            "\nFor ordinary workspace commands use `use_default` and omit `additionalPermissions` \
+             (null in strict mode). For a one-time sandboxed grant, set `sandboxPermissions` to \
+             `with_additional_permissions`, give a non-empty `justification`, and list only the \
+             required requestable resources in `additionalPermissions`. Omit `prefixRule` and \
+             `desktopSessionId`. Never escalate after a denial.",
+        );
+    }
+}
+
+/// The system prompt used when no custom prompt replaces it. It names the
+/// shell that runs commands on this machine, as the tool descriptions do.
+pub(crate) fn default_system_prompt() -> &'static str {
+    static PROMPT: OnceLock<String> = OnceLock::new();
+    PROMPT.get_or_init(|| system_prompt_for_shell(crate::runtime::tool_shell::tool_shell()))
+}
+
+fn system_prompt_for_shell(shell: &crate::runtime::tool_shell::ToolShell) -> String {
+    format!(
+        "{SYSTEM_PROMPT_BEFORE_SHELL} {} {SYSTEM_PROMPT_AFTER_SHELL}",
+        shell.system_prompt_sentence()
+    )
+}
+
+pub(crate) fn build_system_prompt(
+    custom_prompt: Option<&str>,
+    append_system_prompt: &[String],
+    context_files: &[crate::runtime::context_files::ContextFile],
+) -> String {
+    let mut prompt = custom_prompt
+        .filter(|prompt| !prompt.is_empty())
+        .unwrap_or(default_system_prompt())
+        .to_owned();
+    for addition in append_system_prompt.iter().filter(|text| !text.is_empty()) {
+        prompt.push_str("\n\n");
+        prompt.push_str(addition);
+    }
+    if context_files.is_empty() {
+        return prompt;
+    }
+
+    prompt.push_str("\n\n<project_context>\nProject-specific instructions and guidelines:");
+    for file in context_files {
+        prompt.push_str("\n\n<project_instructions path=\"");
+        prompt.push_str(&escape_xml_attribute(&file.path.to_string_lossy()));
+        prompt.push_str("\">\n");
+        prompt.push_str(&file.content);
+        prompt.push_str("\n</project_instructions>");
+    }
+    prompt.push_str("\n</project_context>");
+    prompt
+}
+
+fn escape_xml_attribute(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('\"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}

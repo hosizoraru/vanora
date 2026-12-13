@@ -66,6 +66,9 @@ new session starts.
 ```
 
 If `type` is omitted, `command` selects stdio and `url` selects Streamable HTTP.
+The HTTP transport accepts both `"http"` and `"streamable-http"` as its type.
+Server names can contain ASCII letters, digits, underscores and hyphens.
+Use distinct names after replacing hyphens with underscores.
 `timeout` sets per-request timeout in seconds (default `60`). Invalid server
 configs, failed initializations, or malformed tool schemas are skipped with a
 warning so other servers continue loading. Transient startup failures (network,
@@ -73,18 +76,72 @@ warning so other servers continue loading. Transient startup failures (network,
 retried automatically. MCP servers are not inherited by subagents, and remote
 TUI tabs use the Core host's configuration.
 
+### Editor validation
+
+Use the [Vanora MCP schema](mcp.schema.json) for completion and validation in
+editors that support JSON Schema draft 7. For a user file, save a copy of the
+schema beside `~/.vanora/mcp.json` and add `"$schema": "./mcp.schema.json"` at
+the top level of `mcp.json`. The schema flags unknown keys, conflicting
+transports and unsupported protocol versions as you edit. For example, a
+server can have either `command` or `url`.
+
+For a project file, use the `#/definitions/project` fragment. For example,
+this `.vanora/mcp.json` in a Vanora checkout disables an inherited server
+and adds a stateless HTTP server.
+
+```json
+{
+  "$schema": "../docs/mcp.schema.json#/definitions/project",
+  "mcpServers": {
+    "filesystem": { "enabled": false },
+    "docs": {
+      "url": "https://mcp.example.com/docs",
+      "protocol": "2026-07-28"
+    }
+  }
+}
+```
+
+Adjust the relative path if the schema lives elsewhere. A project override
+can set only `enabled`, `exposure` and `toolExposure`. Keep `auth.provider` in
+the user file. Vanora ignores `$schema` and still checks environment expansion,
+credentials, name conflicts and workspace permissions when it loads servers.
+
+### Protocol versions
+
+Both transports accept `"protocol": "auto"` (the default) or
+`"protocol": "2026-07-28"` on a server entry. Automatic negotiation starts
+with `initialize` for compatibility with stateful servers. If the server
+rejects that method or selects the stateless revision, Vanora sends
+`server/discover`. A stdio server that exits or rejects discovery after that
+initial rejection gets one fresh start. A timeout or authentication failure
+during initialization does not trigger a protocol change.
+
+Set `"protocol": "2026-07-28"` to go straight to discovery. Each request then
+carries the protocol version, client identity and capabilities. A tool call
+or resource read may ask for more input, including the empty root list.
+Vanora allows at most 16 rounds and rejects unsupported input methods.
+
+Stateless HTTP requests carry `Mcp-Method`, `Mcp-Name` where applicable, and
+`Mcp-Param-*` headers for arguments annotated with `x-mcp-header`. A tool with
+invalid annotations is excluded. A header mismatch error (`-32020`) causes
+one refresh of the tool schemas and a retry with the new headers. Stateless
+servers use no session ID, GET stream or DELETE request.
+
 ### Transports and authentication
 
 **Stdio** launches commands directly without a shell. Relative `cwd` resolves
 against the session working directory, and `env` expands `${NAME}` from the
 Vanora environment. Child stdout carries JSON-RPC; stderr is discarded. A
 timed-out or cancelled stdio call resets its connection, and a later call
-reconnects if needed. Child processes exit when the session ends.
+reconnects if needed. Closing a stdio connection or losing its launcher ends
+the server's process group on Unix and its job on Windows. Helpers that leave
+the Unix process group are outside that cleanup boundary.
 
 **Streamable HTTP** accepts `http` or `https` URLs, rejects redirects (so
 credentials stay on the configured origin), and expands `${NAME}` in `headers`
 (omitted from diagnostics). Responses may be `application/json` or
-`text/event-stream`, capped at 16 MiB per body or SSE event. On first use,
+`text/event-stream`, capped at 16 MiB per body or SSE event. For stateful servers,
 Vanora runs `initialize`, adopts the server's protocol version and optional
 `Mcp-Session-Id`, sends `notifications/initialized`, follows `tools/list`
 cursors, and registers tools as `mcp__<server>__<tool>`.
@@ -105,10 +162,16 @@ cursors, and registers tools as `mcp__<server>__<tool>`.
 
 ### Server-initiated messages and reconnects
 
-After initialization, Vanora opens a `GET` `text/event-stream` for HTTP servers
+After initialization, Vanora opens a `GET` `text/event-stream` for stateful HTTP servers
 and reconnects on drop with `Last-Event-ID` and exponential backoff (preserving
 the `POST` session). `405` disables the stream without retry; `401`/`403` uses
 the same `auth.provider` refresh path. A best-effort `DELETE` is sent on close.
+
+For stateless servers that advertise `tools.listChanged`, Vanora requests
+`subscriptions/listen` on the stdio connection or a separate HTTP POST event
+stream. The client tracks tool changes after acknowledgment and refreshes
+the available tools at the next prompt. If the subscription ends unexpectedly,
+Vanora tries to reopen it and refreshes the list to catch missed changes.
 
 Server-initiated requests on both transports:
 
@@ -132,8 +195,9 @@ rules cannot override a plan-mode refusal.
 
 ## Tool exposure
 
-Sessions default to `"toolExposure": "compact"`, exposing seven direct
-built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `tool_search`)
+Sessions default to `"toolExposure": "compact"`, exposing direct built-in
+tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `tool_search`, plus
+`apply_patch` for models that edit with patches)
 and loading others via `tool_search` (by exact name or BM25 query over names,
 descriptions, parameter schemas, built-in capability summaries, and search aliases). `write_stdin` (active `bash` session),
 `exit_plan_mode` (plan mode), and `goal` (active goal) appear automatically.
@@ -175,7 +239,28 @@ matching `*` wildcard in declaration order:
 | `direct` | Declared in every model request. |
 | `hidden` | Excluded from model requests, discovery, CodeMode, and call routing. |
 
+Model providers can reject a whole request over an unsupported parameter
+name. If any input property name, including a nested one, falls outside
+`[A-Za-z0-9_.-]{1,64}`, Vanora keeps that tool available only in CodeMode.
+For example, a script can still pass `{ "$vectorSearch": "needle" }` using
+the original key. Hidden tools stay hidden.
+
 Start a new session after editing exposure settings.
+
+### Calling a server while it connects
+
+The first prompt waits up to ten seconds for servers with direct tools.
+CodeMode lists connecting namespaces that may expose `codemode` or `deferred`
+tools. A named lookup such as `await api("github")` or a call such as
+`await tools.github__list_issues({})` waits up to one minute for that server,
+subject to the script deadline and cancellation. Concurrent lookups of the
+same namespace share the wait. The script can use the newly available tools
+immediately, with the same visibility and permission checks as later calls.
+
+Searches across namespaces return available tools without waiting. In a
+cross-namespace search, `api({query: "issue"})` also lists servers still
+connecting. The array from `searchTools("issue")` exposes those names through
+its optional `pendingNamespaces` property.
 
 ## Resources
 
@@ -192,7 +277,7 @@ These tools adopt the widest server-level exposure among visible resource
 servers (`direct` > `codemode` > `deferred`). CodeMode scripts receive raw
 structured results. Resource icons and MCP App resources (`ui://`,
 `text/html;profile=mcp-app`) are omitted. Resource reads/lists retry once on
-HTTP `408`, `429`, or `5xx`; MCP tool calls are not retried.
+HTTP `408`, `429`, or `5xx`. These statuses do not trigger retries of tool calls.
 
 ## Expose Vanora as an MCP server
 

@@ -116,12 +116,11 @@ width in terminal columns for new images.
   the current run finishes; picking the active value again clears the queued
   change.
 
-`/undo` withdraws the latest queued request first; targeting a delivered
-request cancels the active run and waits for tool cleanup before restoring
-history and workspace files (see [Undo and redo](json-mode.md#undo-and-redo)).
-
 `/tree` can be browsed mid-stream. Confirming a jump interrupts the active run,
 returns queued messages to the editor, and switches to the selected entry.
+Selecting a user message restores its text to the editor and moves the
+conversation to its parent, even when that message is the current leaf.
+A summary of the abandoned branch includes the prompt that left the context.
 
 Commands deferred until the active run settles: `/compact`, `/reload`,
 `/clone`, `/plan`, `/auto-compact <arg>`, `/auto-retry <arg>`, `/logout`,

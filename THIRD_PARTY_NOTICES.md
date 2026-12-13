@@ -3,9 +3,10 @@
 ## Pinned submodules
 
 Vanora ships code from [vanora-sandbox](https://github.com/VANORA-Team/vanora-sandbox),
-[vanora-tui-sdk](https://github.com/VANORA-Team/vanora-tui-sdk), and
-[Tenon](https://github.com/VANORA-Team/tenon). Tenon declares GPL-3.0-or-later.
-The root GPL text also accompanies Tenon in the release package.
+[Teahouse](https://github.com/VANORA-Team/teahouse), and
+[Tenon](https://github.com/VANORA-Team/tenon). All three declare GPL-3.0-or-later.
+Release packages include the GPL text for each dependency and list its exact
+source revision in `SOURCE.txt`.
 
 ## Microsoft MXC on Windows
 
@@ -40,14 +41,14 @@ and the [Microsoft Privacy Statement](https://privacy.microsoft.com/privacystate
 
 ## Session transcript storage
 
-The former `vanora-session` crate's [JSONL transcript implementation](crates/vanora/src/runtime/storage/transcript)
-retains its [MIT license](crates/vanora/src/runtime/storage/transcript/LICENSE).
+The former `vanora-session` crate's [JSONL transcript implementation](crates/vanora-core/src/runtime/storage/transcript)
+retains its [MIT license](crates/vanora-core/src/runtime/storage/transcript/LICENSE).
 Release packages include the text as `third-party-licenses/vanora-session.txt`.
 
 ## Lovely Mermaid
 
 The TUI embeds Lovely Mermaid 0.3.3 under Apache-2.0. Its license is included
-with the [bundled renderer](crates/vanora/assets/lovely-mermaid.LICENSE).
+with the [bundled renderer](crates/vanora-tui/assets/lovely-mermaid.LICENSE).
 
 ## Pi
 
@@ -81,10 +82,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Pi v1.7.0
+## Pi v1.10.0
 
-Vanora's default model preferences are based on the
-[Pi v1.7.0 model resolver](https://github.com/earendil-works/pi/blob/v1.7.0/packages/coding-agent/src/core/model-resolver.ts).
+Vanora bundles model metadata from [pi-ai](https://www.npmjs.com/package/@earendil-works/pi-ai/v/1.10.0)
+and uses the default model preferences from the
+[Pi v1.10.0 model resolver](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/core/model-resolver.ts).
 
 ```text
 MIT License

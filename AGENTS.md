@@ -5,8 +5,8 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 ## Project facts
 
 - The workspace uses Rust edition 2024 and inherits package versions from the
-  root `Cargo.toml`. The root workspace contains `crates/vanora` (the default member)
-  and `crates/vanora-plugin-sdk`.
+  root `Cargo.toml`. The root workspace contains `crates/vanora` (the default member),
+  `crates/vanora-core`, `crates/vanora-tui`, and `crates/vanora-plugin-sdk`.
   Keep `rust-toolchain.toml` and the CI toolchain on the same channel.
 - Pin dependencies exactly in `[workspace.dependencies]` and prefer
   `workspace = true` in member crates. Justify new dependencies or changes to
@@ -24,21 +24,21 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 
 | Path | Contents |
 | --- | --- |
-| `crates/vanora/src/runtime` | Shared runtime: sessions, agent loop, providers, tools, permissions, MCP, LSP, plugins, sandbox glue |
-| `crates/vanora/src/runtime/storage` | JSONL session transcripts and the separate SQLite durable task journal |
-| `crates/vanora` | `vanora` binary: headless CLI, JSON mode, RPC mode, and the ratatui terminal UI |
+| `crates/vanora-core/src/runtime` | Shared runtime: sessions, agent loop, providers, tools, permissions, MCP, LSP, plugins, sandbox glue |
+| `crates/vanora-core/src/runtime/storage` | JSONL session transcripts and the separate SQLite durable task journal |
+| `crates/vanora` | `vanora` binary: headless CLI, JSON mode, RPC mode, and the optional terminal UI |
 | `crates/vanora/src/cli` | CLI front end: argument parsing, headless modes, and process entry |
-| `crates/vanora/src/tui` | Terminal UI (ratatui + crossterm); `themes/` and `assets/` sit at the package root |
+| `crates/vanora-tui/src` | Terminal UI (ratatui + crossterm); `themes/` and `assets/` sit at the package root |
 | `crates/teahouse` | Teahouse: reusable terminal runtime, streamed transcript, and widgets |
-| `crates/vanora/src/server` | Server mode: HTTP/WebSocket API, session workers, durable runs |
-| `crates/vanora/src/client` | Client of the server API used by other front ends |
-| `crates/vanora/src/protocol` | Shared command and durable-run types |
-| `crates/vanora/src/browser_use` | Managed browser automation backend (Chromium CDP and Firefox WebDriver BiDi) |
-| `crates/vanora/src/desktop` | Scoped desktop inspection and input automation (macOS, Windows, and Linux) |
-| `crates/vanora/src/im` | Native IM bridge and adapter supervision |
+| `crates/vanora-core/src/server` | Server mode: HTTP/WebSocket API, session workers, durable runs |
+| `crates/vanora-core/src/remote` | Host discovery, pairing, bidirectional sessions, and task delegation |
+| `crates/vanora-core/src/protocol` | Shared command and durable-run types |
+| `crates/vanora-core/src/browser_use` | Managed browser automation backend (Chromium CDP and Firefox WebDriver BiDi) |
+| `crates/vanora-core/src/computer_use` | Scoped desktop inspection and input automation (macOS, Windows, and Linux) |
+| `crates/vanora-core/src/im` | Native IM bridge and adapter supervision |
 | `crates/vanora-sandbox` | OS sandbox (crate `agent-sandbox`) |
 | `crates/tenon` | Plugin lifecycle and composition library |
-| `crates/vanora/src/wasm_host` | WebAssembly component host for plugins |
+| `crates/vanora-core/src/wasm_host` | WebAssembly component host for plugins |
 | `crates/vanora-plugin-sdk` | Plugin guest API, WIT contract, and optional native adapter helpers |
 | `docs/` | Feature guides |
 | `examples/` | Separate plugin and adapter workspace, plus example configurations and prompts |
@@ -59,12 +59,12 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
   terminal I/O, rendering, and widget primitives there. Keep Vanora session
   state, slash commands, plugin host APIs and examples, and product-specific
   panels in the main repository.
-- Define configurable application shortcuts in `crates/vanora/src/tui/keymap.rs`
+- Define configurable application shortcuts in `crates/vanora-tui/src/keymap.rs`
   and use the keymap when dispatching them.
 - `.merge-files` lists files that are merged across a rewrite and therefore need
   coordinated edits:
-  `crates/vanora/src/runtime/permissions.rs`, `settings.rs`, `tools/mod.rs`, and
-  `crates/vanora/src/tui/{commands,input,mod}.rs`. Edit these deliberately; do not
+  `crates/vanora-core/src/runtime/permissions.rs`, `settings.rs`, `tools/mod.rs`, and
+  `crates/vanora-tui/src/{commands,input,lib}.rs`. Edit these deliberately; do not
   restructure them casually.
 - Keep changes inside the workspace. `.git` internals and `.env` files are off
   limits. Keep credentials, local session state, and build output out of commits.
@@ -117,6 +117,7 @@ Run format and Clippy checks after code changes.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo check -p vanora --no-default-features --locked
 ```
 
 - Run the affected tests, including any test you add or modify. Use
@@ -125,14 +126,15 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   tests under `crates/<crate>/tests/`. Use offline fixtures, such as the provider
   in `crates/vanora/tests/local_sessions.rs`, for provider-dependent tests.
 - For TUI rendering changes, run
-  `cargo test --release -p vanora perf_bench -- --ignored --nocapture --test-threads=1`.
+  `cargo test --release -p vanora-tui perf_bench -- --ignored --nocapture --test-threads=1`.
 - Use `python3 scripts/build-release.py` to verify the release binary.
 
 ### CI
 
-[CI](.github/workflows/ci.yml) tests both the product and example workspaces with
-`--workspace --locked` and defines platform-specific submodule checks. CI treats
-Clippy warnings as errors.
+[CI](.github/workflows/ci.yml) tests the product workspace with
+`--workspace --locked`, checks example formatting and dependencies, and runs
+macOS and Windows integration tests. Each submodule runs its own checks and
+tests in its repository. CI treats Clippy warnings as errors.
 Run the full workspace test suite locally only when the scope of the change
 warrants it or the user explicitly requests it.
 
@@ -140,6 +142,9 @@ warrants it or the user explicitly requests it.
 
 - Commit only when the user asks. Check `git status` and stage only the paths
   changed for the current task. Use a concise subject such as `fix(tui): restore focus`.
+- Keep commits atomic within each submodule. At the end of the task, update
+  all affected submodule pins together in a single commit in the parent
+  repository.
 - Preserve unrelated staged, unstaged, and untracked changes. Avoid broad
   resets, cleanups, checkout, or stash operations. During a rebase, resolve
   conflicts only in files you changed and ask about conflicts elsewhere.

@@ -1,19 +1,7 @@
-//! The Vanora application library: runtime, transport, and front ends.
-//!
-//! `tui` holds the interactive ratatui application; `cli` parses the `vanora`
-//! command line, runs the headless modes, and hands interactive invocations to
-//! the TUI. `main.rs` only starts the process.
+//! Command-line entry points and the optional interactive frontend.
 
-pub mod browser_use;
 pub mod cli;
-pub mod client;
-pub mod desktop;
-pub mod im;
-pub mod protocol;
-pub mod runtime;
-pub mod server;
-pub mod tui;
-pub mod wasm_host;
 
-/// Managed-browser backend under its historical module name.
-pub use browser_use as browser;
+pub use vanora_core::*;
+#[cfg(feature = "tui")]
+pub use vanora_tui as tui;

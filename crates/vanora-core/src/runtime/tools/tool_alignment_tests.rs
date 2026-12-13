@@ -1,0 +1,2557 @@
+use std::{fs, sync::atomic::AtomicBool};
+
+use crate::runtime::{InteractionEvent, tool_command::LocalToolCommandExecutor};
+
+use super::grep::MAX_GREP_LINE_BYTES;
+use super::*;
+use crate::runtime::permissions::{
+    ApprovalPolicy, PermissionAxes, PermissionPreset, ReviewFuture, SandboxMode,
+};
+
+fn tool_call(name: &str, input: Value) -> ToolCall {
+    ToolCall {
+        id: format!("call-{name}"),
+        name: name.to_owned(),
+        input,
+        arguments_error: None,
+    }
+}
+
+#[tokio::test]
+async fn disabled_web_search_is_rejected_by_both_authorization_paths() {
+    let mut permissions = SessionPermissions::new(
+        PermissionPreset::FullAccess,
+        PermissionRules::empty(),
+        false,
+    );
+    permissions.web_search.set_enabled(false);
+    let call = tool_call("web_search", json!({"query": "public docs"}));
+    let root = Path::new(".");
+    let mut grants = HashSet::new();
+    // Nested CodeMode calls go through this same gate.
+    let outcome = authorize(
+        &call,
+        root,
+        &mut permissions,
+        None,
+        &mut grants,
+        &CancellationToken::new(),
+        None,
+    )
+    .await;
+    assert!(outcome.is_err());
+}
+
+struct FixedReviewer(ReviewDecision);
+
+impl AutoReviewer for FixedReviewer {
+    fn review<'a>(&'a self, _request: &'a ReviewRequest) -> ReviewFuture<'a> {
+        let decision = self.0;
+        Box::pin(async move { decision })
+    }
+}
+
+fn review_call() -> ToolCall {
+    tool_call(
+        "bash",
+        json!({
+            "command": "echo reviewed",
+            "sandboxPermissions": "require_escalated",
+            "justification": "test the automatic reviewer"
+        }),
+    )
+}
+
+fn review_permissions() -> SessionPermissions {
+    SessionPermissions::new(
+        PermissionPreset::ApproveForMe,
+        PermissionRules::empty(),
+        true,
+    )
+}
+
+#[tokio::test]
+async fn delegated_tasks_follow_the_host_command_policy() -> Result<()> {
+    let rules = PermissionRules::from_value(&json!({
+        "ask": ["Bash(echo reviewed:*)", "Write"]
+    }))?;
+    let mut permissions = SessionPermissions::from_axes(
+        PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest),
+        rules,
+        true,
+    );
+    let directory = tempfile::tempdir()?;
+    let checkout = directory.path().join("checkout");
+    permissions.host_task_checkout = Some(checkout.clone());
+    let mut allowed = HashSet::new();
+    let cancellation = CancellationToken::new();
+    // A host-task command needs the host's approval whether or not a sandbox
+    // could confine it.
+    for (call, sandbox_active) in [
+        (review_call(), true),
+        (tool_call("bash", json!({"command": "echo ready"})), false),
+    ] {
+        permissions.sandbox_active = sandbox_active;
+        assert!(
+            authorize(
+                &call,
+                &checkout,
+                &mut permissions,
+                None,
+                &mut allowed,
+                &cancellation,
+                None,
+            )
+            .await
+            .is_err(),
+            "command ran without approval"
+        );
+
+        let (client, mut receiver) = InteractionClient::channel();
+        let responder = tokio::spawn(async move {
+            let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+                panic!("expected the host's command approval");
+            };
+            request.respond(InteractionResponse::Permission(
+                PermissionDecision::AllowOnce,
+            ))
+        });
+        let authorization = authorize(
+            &call,
+            &checkout,
+            &mut permissions,
+            Some(&client),
+            &mut allowed,
+            &cancellation,
+            None,
+        )
+        .await;
+        drop(client);
+        responder.await??;
+        authorization?;
+    }
+
+    assert!(
+        authorize(
+            &tool_call(
+                "write",
+                json!({"path": "../original", "content": "outside"}),
+            ),
+            &checkout,
+            &mut permissions,
+            None,
+            &mut allowed,
+            &cancellation,
+            None,
+        )
+        .await
+        .is_err(),
+        "outside file write was authorized"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_review_allow_authorizes_without_a_prompt() {
+    let mut permissions = review_permissions();
+    let mut allowed = HashSet::new();
+    let allow = FixedReviewer(ReviewDecision::Allow);
+    let authorized = authorize(
+        &review_call(),
+        Path::new("."),
+        &mut permissions,
+        None,
+        &mut allowed,
+        &CancellationToken::new(),
+        Some(&allow),
+    )
+    .await
+    .expect("automatic review allowed the call");
+    assert_eq!(authorized.call().name, "bash");
+    assert!(allowed.is_empty());
+
+    // Deny blocks the call. Ask, and a missing reviewer, fall back to the human
+    // frontend, which is absent here, so the call stays unauthorized.
+    let deny = FixedReviewer(ReviewDecision::Deny);
+    let ask = FixedReviewer(ReviewDecision::Ask);
+    for (decision, reviewer) in [
+        ("deny", Some(&deny as &dyn AutoReviewer)),
+        ("ask", Some(&ask as &dyn AutoReviewer)),
+        ("missing reviewer", None),
+    ] {
+        assert!(
+            authorize(
+                &review_call(),
+                Path::new("."),
+                &mut permissions,
+                None,
+                &mut HashSet::new(),
+                &CancellationToken::new(),
+                reviewer,
+            )
+            .await
+            .is_err(),
+            "a {decision} review must not run the call without a frontend"
+        );
+    }
+}
+
+#[tokio::test]
+async fn absolute_workspace_writes_and_edits_run_without_approval() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let mcp = McpClientManager::empty(root.clone());
+    let cancellation = CancellationToken::new();
+    let permissions = SessionPermissions::new(
+        PermissionPreset::AskForApproval,
+        PermissionRules::empty(),
+        false,
+    );
+    let target = root.join("new").join("notes.txt");
+    for call in [
+        tool_call("write", json!({"path": target, "content": "before\n"})),
+        tool_call(
+            "edit",
+            json!({"path": target, "edits": [{"oldText": "before", "newText": "after"}]}),
+        ),
+    ] {
+        let authorized = authorize_without_wait(&call, &root, &permissions, &HashSet::new())?
+            .context("workspace file operation unexpectedly needs approval")?;
+        let result = execute_parallel_tool(
+            authorized,
+            &root,
+            &workspace,
+            &executor,
+            None,
+            None,
+            &mcp,
+            &cancellation,
+            None,
+            &mut |_| Ok(()),
+        )
+        .await;
+        assert!(!result.is_error, "{}: {}", call.name, result.content);
+    }
+    assert_eq!(fs::read_to_string(target)?, "after\n");
+    Ok(())
+}
+
+/// Authorize and run one patch through the same entry points the agent loop uses.
+async fn run_patch(
+    root: &std::path::Path,
+    workspace: &ToolWorkspace,
+    permissions: &SessionPermissions,
+    patch: &str,
+) -> Result<ToolResult> {
+    let call = tool_call(
+        crate::runtime::tools::APPLY_PATCH_TOOL_NAME,
+        json!({"input": patch}),
+    );
+    let authorized = authorize_without_wait(&call, root, permissions, &HashSet::new())?
+        .context("the patch unexpectedly needs approval")?;
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let mcp = McpClientManager::empty(root.to_path_buf());
+    Ok(execute_parallel_tool(
+        authorized,
+        root,
+        workspace,
+        &executor,
+        None,
+        None,
+        &mcp,
+        &CancellationToken::new(),
+        None,
+        &mut |_| Ok(()),
+    )
+    .await)
+}
+
+#[tokio::test]
+async fn apply_patch_adds_updates_moves_and_deletes_in_one_call() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    fs::write(
+        root.join("main.rs"),
+        "fn main() {\n    let timeout = 30;\n}\n",
+    )?;
+    fs::write(root.join("old.rs"), "old\n")?;
+    fs::write(root.join("obsolete.rs"), "gone\n")?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let permissions = SessionPermissions::new(
+        PermissionPreset::FullAccess,
+        PermissionRules::empty(),
+        false,
+    );
+    let result = run_patch(
+        &root,
+        &workspace,
+        &permissions,
+        "*** Begin Patch\n\
+         *** Add File: config.rs\n\
+         +pub const TIMEOUT: u64 = 60;\n\
+         *** Update File: main.rs\n\
+         @@\n\
+         -    let timeout = 30;\n\
+         +    let timeout = 60;\n\
+         *** Update File: old.rs\n\
+         *** Move to: new.rs\n\
+         @@\n\
+         -old\n\
+         +new\n\
+         *** Delete File: obsolete.rs\n\
+         *** End Patch\n",
+    )
+    .await?;
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(
+        fs::read_to_string(root.join("config.rs"))?,
+        "pub const TIMEOUT: u64 = 60;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("main.rs"))?,
+        "fn main() {\n    let timeout = 60;\n}\n"
+    );
+    assert_eq!(fs::read_to_string(root.join("new.rs"))?, "new\n");
+    assert!(!root.join("old.rs").exists());
+    assert!(!root.join("obsolete.rs").exists());
+    // The model-facing summary names every file, as Codex's does.
+    let details = result.details.context("the patch reports its files")?;
+    assert_eq!(details["applyPatch"]["added"], 1);
+    assert_eq!(details["applyPatch"]["modified"], 2);
+    assert_eq!(details["applyPatch"]["deleted"], 1);
+    assert_eq!(details["applyPatch"]["moved"], 1);
+    // A deleted file quotes the lines it removed, so the card can show them.
+    let deleted = details["files"]
+        .as_array()
+        .and_then(|files| files.iter().find(|file| file["path"] == "obsolete.rs"))
+        .context("the deleted file is reported")?;
+    assert_eq!(deleted["action"], "deleted");
+    assert_eq!(deleted["removedLines"], 1);
+    assert_eq!(deleted["diff"], "-gone");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_patch_move_keeps_the_files_mode() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let script = root.join("run.sh");
+    fs::write(&script, "#!/bin/sh\necho hi\n")?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let permissions = SessionPermissions::new(
+        PermissionPreset::FullAccess,
+        PermissionRules::empty(),
+        false,
+    );
+    let result = run_patch(
+        &root,
+        &workspace,
+        &permissions,
+        "*** Begin Patch\n\
+         *** Update File: run.sh\n\
+         *** Move to: bin/run.sh\n\
+         @@\n\
+         -echo hi\n\
+         +echo hello\n\
+         *** End Patch\n",
+    )
+    .await?;
+    assert!(!result.is_error, "{}", result.content);
+    // A copy-then-delete move would hand the destination the default mode.
+    let moved = root.join("bin/run.sh");
+    assert_eq!(fs::read_to_string(&moved)?, "#!/bin/sh\necho hello\n");
+    assert_eq!(fs::metadata(&moved)?.permissions().mode() & 0o777, 0o755);
+    assert!(!script.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn apply_patch_writes_nothing_when_one_hunk_does_not_match() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    fs::write(root.join("first.txt"), "one\n")?;
+    fs::write(root.join("second.txt"), "two\n")?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let permissions = SessionPermissions::new(
+        PermissionPreset::FullAccess,
+        PermissionRules::empty(),
+        false,
+    );
+    let result = run_patch(
+        &root,
+        &workspace,
+        &permissions,
+        "*** Begin Patch\n\
+         *** Update File: first.txt\n\
+         @@\n\
+         -one\n\
+         +ONE\n\
+         *** Update File: second.txt\n\
+         @@\n\
+         -missing\n\
+         +MISSING\n\
+         *** End Patch\n",
+    )
+    .await?;
+    assert!(result.is_error, "an unmatched hunk must fail the patch");
+    assert!(result.content.contains("second.txt"), "{}", result.content);
+    assert_eq!(fs::read_to_string(root.join("first.txt"))?, "one\n");
+    assert_eq!(fs::read_to_string(root.join("second.txt"))?, "two\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_patch_replaces_an_existing_file_like_codex() -> Result<()> {
+    // `Add File` writes the file a patch names, so it replaces one that is
+    // already there; the result says so instead of hiding it.
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    fs::write(root.join("keep.txt"), "keep\n")?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let permissions = SessionPermissions::new(
+        PermissionPreset::FullAccess,
+        PermissionRules::empty(),
+        false,
+    );
+    let result = run_patch(
+        &root,
+        &workspace,
+        &permissions,
+        "*** Begin Patch\n*** Add File: keep.txt\n+replaced\n*** End Patch\n",
+    )
+    .await?;
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(fs::read_to_string(root.join("keep.txt"))?, "replaced\n");
+    let details = result.details.context("the patch reports its files")?;
+    assert_eq!(details["files"][0]["replaced"], true);
+    assert!(
+        result.content.contains("(replaced an existing file)"),
+        "{}",
+        result.content
+    );
+    Ok(())
+}
+
+/// A frontend that keeps no unsaved buffers, so only its presence matters here.
+struct AttachedFrontend;
+
+impl crate::runtime::EditorBuffers for AttachedFrontend {
+    fn read_text<'a>(
+        &'a self,
+        _path: &'a std::path::Path,
+    ) -> crate::runtime::tool_fs::ToolFileSystemFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+#[tokio::test]
+async fn a_patch_reports_whole_file_text_only_with_a_frontend() -> Result<()> {
+    for (attached, expected) in [(false, false), (true, true)] {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        fs::write(root.join("doc.txt"), "before\n")?;
+        let mut workspace = ToolWorkspace::local(&root)?;
+        if attached {
+            workspace.set_editor_buffers(Arc::new(AttachedFrontend));
+        }
+        let permissions = SessionPermissions::new(
+            PermissionPreset::FullAccess,
+            PermissionRules::empty(),
+            false,
+        );
+        let result = run_patch(
+            &root,
+            &workspace,
+            &permissions,
+            "*** Begin Patch\n\
+             *** Update File: doc.txt\n\
+             @@\n\
+             -before\n\
+             +after\n\
+             *** End Patch\n",
+        )
+        .await?;
+        assert!(!result.is_error, "{}", result.content);
+        let details = result.details.context("the patch reports its files")?;
+        let file = &details["files"][0];
+        assert_eq!(
+            file.get("oldText").and_then(Value::as_str),
+            expected.then_some("before\n"),
+            "attached: {attached}"
+        );
+        assert_eq!(
+            file.get("newText").and_then(Value::as_str),
+            expected.then_some("after\n"),
+            "attached: {attached}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_operations_on_one_file_apply_in_patch_order() -> Result<()> {
+    // Codex replays the patch in order, so a second entry for the same file
+    // continues from the first instead of reading the stale disk content.
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    fs::write(root.join("doc.txt"), "one\nthree\n")?;
+    fs::write(root.join("gone.txt"), "bye\n")?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let permissions = SessionPermissions::new(
+        PermissionPreset::FullAccess,
+        PermissionRules::empty(),
+        false,
+    );
+    let result = run_patch(
+        &root,
+        &workspace,
+        &permissions,
+        "*** Begin Patch\n\
+         *** Update File: doc.txt\n\
+         @@\n\
+         -one\n\
+         +two\n\
+         *** Update File: doc.txt\n\
+         @@\n\
+         -three\n\
+         +four\n\
+         *** Update File: gone.txt\n\
+         @@\n\
+         -bye\n\
+         +bye again\n\
+         *** Delete File: gone.txt\n\
+         *** End Patch\n",
+    )
+    .await?;
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(fs::read_to_string(root.join("doc.txt"))?, "two\nfour\n");
+    assert!(!root.join("gone.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn apply_patch_obeys_the_rules_that_guard_edit_and_write() -> Result<()> {
+    let rules = PermissionRules::from_value(&json!({
+        "deny": ["Edit(private/**)"],
+        "ask": ["Write(notes.txt)"],
+    }))?;
+    let permissions = SessionPermissions::new(PermissionPreset::AskForApproval, rules, true);
+    let root = std::path::Path::new(".");
+    let patch = |files: &str| {
+        tool_call(
+            crate::runtime::tools::APPLY_PATCH_TOOL_NAME,
+            json!({"input": files}),
+        )
+    };
+    let denied =
+        patch("*** Begin Patch\n*** Update File: private/gen.rs\n@@\n-a\n+b\n*** End Patch\n");
+    let error = match authorize_without_wait(&denied, root, &permissions, &HashSet::new()) {
+        Err(error) => error,
+        Ok(_) => panic!("an Edit deny rule must cover a patch"),
+    };
+    assert!(error.to_string().contains("private"), "{error}");
+
+    let asked = patch("*** Begin Patch\n*** Add File: notes.txt\n+x\n*** End Patch\n");
+    assert!(
+        authorize_without_wait(&asked, root, &permissions, &HashSet::new())?.is_none(),
+        "a Write ask rule must cover a patch"
+    );
+
+    // One allowed file does not buy the patch a denied neighbour.
+    let mixed = patch(
+        "*** Begin Patch\n\
+         *** Add File: src/ok.rs\n+x\n\
+         *** Delete File: .env\n\
+         *** End Patch\n",
+    );
+    let error = match authorize_without_wait(&mixed, root, &permissions, &HashSet::new()) {
+        Err(error) => error,
+        Ok(_) => panic!("a protected path in any operation must deny the patch"),
+    };
+    assert!(error.to_string().contains("protected"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn apply_patch_move_targets_are_checked_like_the_source() -> Result<()> {
+    let permissions = SessionPermissions::new(
+        PermissionPreset::AskForApproval,
+        PermissionRules::empty(),
+        false,
+    );
+    let call = tool_call(
+        crate::runtime::tools::APPLY_PATCH_TOOL_NAME,
+        json!({"input": "*** Begin Patch\n*** Update File: inside.rs\n*** Move to: ../escape.rs\n@@\n-a\n+b\n*** End Patch\n"}),
+    );
+    assert!(
+        authorize_without_wait(
+            &call,
+            std::path::Path::new("."),
+            &permissions,
+            &HashSet::new()
+        )?
+        .is_none(),
+        "moving a file out of the workspace needs approval"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_read_only_sandbox_denies_a_patch() -> Result<()> {
+    let permissions = SessionPermissions::from_axes(
+        PermissionAxes::new(SandboxMode::ReadOnly, ApprovalPolicy::Never),
+        PermissionRules::empty(),
+        false,
+    );
+    let call = tool_call(
+        crate::runtime::tools::APPLY_PATCH_TOOL_NAME,
+        json!({"input": "*** Begin Patch\n*** Add File: new.rs\n+x\n*** End Patch\n"}),
+    );
+    let error = match authorize_without_wait(
+        &call,
+        std::path::Path::new("."),
+        &permissions,
+        &HashSet::new(),
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("a read-only session must not patch files"),
+    };
+    assert!(error.to_string().contains("read-only"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn a_restricted_tool_list_can_still_name_the_patch_tool() -> Result<()> {
+    // A subagent that names `apply_patch` gets it; one that names only the
+    // exact-text tools does not silently gain the patch tool.
+    let patch_only = definitions_for(Some(
+        &[crate::runtime::tools::APPLY_PATCH_TOOL_NAME.to_owned()].into(),
+    ))?;
+    assert_eq!(patch_only.len(), 1);
+    assert_eq!(
+        patch_only[0].name,
+        crate::runtime::tools::APPLY_PATCH_TOOL_NAME
+    );
+    let exact_text = definitions_for(Some(&["write".to_owned()].into()))?;
+    assert!(
+        exact_text
+            .iter()
+            .all(|tool| tool.name != crate::runtime::tools::APPLY_PATCH_TOOL_NAME),
+        "naming write must not add apply_patch"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_patch_tool_offers_grammar_and_function_calling() -> Result<()> {
+    let spec = definitions()
+        .into_iter()
+        .find(|tool| tool.name == crate::runtime::tools::APPLY_PATCH_TOOL_NAME)
+        .context("the patch tool is part of the built-in catalog")?;
+    // A model with grammar tools streams the raw patch text into `input`.
+    let grammar = crate::runtime::tool_sampling::resolve_grammar_constrained_sampling(&spec, true)?
+        .context("a grammar-capable model uses the patch grammar")?;
+    assert_eq!(grammar.syntax, "lark");
+    assert_eq!(grammar.input_property, "input");
+    assert!(grammar.definition.contains("*** Begin Patch"));
+    assert!(grammar.definition.contains("*** End of File"));
+    // Every other model sends the same text in the same string property.
+    assert!(
+        crate::runtime::tool_sampling::resolve_grammar_constrained_sampling(&spec, false)?
+            .is_none()
+    );
+    assert_eq!(spec.input_schema["required"], json!(["input"]));
+    assert_eq!(spec.input_schema["properties"]["input"]["type"], "string");
+    Ok(())
+}
+
+#[test]
+fn absolute_workspace_writes_and_edits_keep_path_rules() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let base = directory.path().canonicalize()?;
+    let root = base.join("workspace");
+    let rules = PermissionRules::from_value(&json!({
+        "ask": ["Write(notes.txt)", "Edit(notes.txt)"],
+        "deny": ["Write(private/**)", "Edit(private/**)"]
+    }))?;
+    let permissions = SessionPermissions::new(PermissionPreset::AskForApproval, rules, true);
+    let grants = HashSet::new();
+    for name in ["write", "edit"] {
+        for path in [
+            root.join("notes.txt"),
+            root.join("nested/../../outside.txt"),
+            base.join("workspace-other/notes.txt"),
+        ] {
+            let call = tool_call(name, json!({"path": path}));
+            assert!(
+                authorize_without_wait(&call, &root, &permissions, &grants)?.is_none(),
+                "{name} {path:?} should require approval"
+            );
+        }
+        let call = tool_call(name, json!({"path": root.join("private/notes.txt")}));
+        assert!(
+            authorize_without_wait(&call, &root, &permissions, &grants).is_err(),
+            "{name} private/notes.txt should be denied"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn writes_to_project_configuration_need_approval() -> Result<()> {
+    let permissions = SessionPermissions::from_axes(
+        PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest),
+        PermissionRules::empty(),
+        true,
+    );
+    let grants = HashSet::new();
+    for path in [
+        ".vanora/lsp.json",
+        "@.vanora/mcp.json",
+        "sub/.VANORA/agents/x.md",
+    ] {
+        let call = tool_call("write", json!({ "path": path }));
+        assert!(
+            authorize_without_wait(&call, Path::new("."), &permissions, &grants)?.is_none(),
+            "{path} configures Vanora for the project"
+        );
+    }
+    assert!(
+        authorize_without_wait(
+            &tool_call("write", json!({ "path": "docs/vanora.md" })),
+            Path::new("."),
+            &permissions,
+            &grants,
+        )?
+        .is_some()
+    );
+    Ok(())
+}
+
+#[test]
+fn tilde_prefixed_writes_report_an_outside_boundary() -> Result<()> {
+    let mut permissions = SessionPermissions::from_axes(
+        PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest),
+        PermissionRules::empty(),
+        true,
+    );
+    let grants = HashSet::new();
+    for path in ["~/x", "@~/x"] {
+        let call = tool_call("write", json!({ "path": path }));
+        assert!(
+            authorize_without_wait(&call, Path::new("."), &permissions, &grants)?.is_none(),
+            "{path} expands to the home directory, so on-request must ask before writing"
+        );
+    }
+    assert!(
+        authorize_without_wait(
+            &tool_call("write", json!({ "path": "~notes.txt" })),
+            Path::new("."),
+            &permissions,
+            &grants,
+        )?
+        .is_some(),
+        "a `~` inside a file name is a workspace-relative file, matching the file layer"
+    );
+    assert!(
+        authorize_without_wait(
+            &tool_call("write", json!({ "path": "@.env", "content": "x" })),
+            Path::new("."),
+            &permissions,
+            &grants,
+        )
+        .is_err(),
+        "the file layer strips one leading `@`, so `@.env` is the protected `.env`"
+    );
+
+    permissions.set_axes(PermissionAxes::new(
+        SandboxMode::WorkspaceWrite,
+        ApprovalPolicy::Never,
+    ));
+    assert!(
+        authorize_without_wait(
+            &tool_call("write", json!({ "path": "@~/x", "content": "x" })),
+            Path::new("."),
+            &permissions,
+            &grants,
+        )
+        .is_err(),
+        "`never` denies a write that leaves the workspace"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn approved_outside_file_access_reaches_the_file_layer() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let base = directory.path().canonicalize()?;
+    let root = base.join("workspace");
+    fs::create_dir(&root)?;
+    let existing = base.join("existing.txt");
+    fs::write(&existing, "before\n")?;
+    let created = base.join("created.txt");
+    let workspace = ToolWorkspace::local(&root)?;
+    let cancellation = CancellationToken::new();
+    let mut emit = |_event: AgentEvent| Ok(());
+
+    workspace.set_file_access(true, true);
+    write_file(
+        &json!({ "path": existing, "content": "after\n" }),
+        &workspace,
+        &cancellation,
+    )
+    .await?;
+    assert_eq!(fs::read_to_string(&existing)?, "after\n");
+    write_file(
+        &json!({ "path": created, "content": "created\n" }),
+        &workspace,
+        &cancellation,
+    )
+    .await?;
+    assert_eq!(fs::read_to_string(&created)?, "created\n");
+    edit_file(
+        &json!({
+            "path": existing,
+            "edits": [{ "oldText": "after", "newText": "edited" }],
+        }),
+        "call-edit-outside",
+        &workspace,
+        &cancellation,
+        &mut emit,
+    )
+    .await?;
+    assert_eq!(fs::read_to_string(&existing)?, "edited\n");
+
+    workspace.set_file_access(false, false);
+    assert!(
+        write_file(
+            &json!({ "path": existing, "content": "denied\n" }),
+            &workspace,
+            &cancellation,
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        edit_file(
+            &json!({
+                "path": existing,
+                "edits": [{ "oldText": "edited", "newText": "denied" }],
+            }),
+            "call-edit-outside-denied",
+            &workspace,
+            &cancellation,
+            &mut emit,
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(&existing)?, "edited\n");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_edit_targets_cannot_escape_the_workspace() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir()?;
+    let base = directory.path().canonicalize()?;
+    let root = base.join("workspace");
+    let outside = base.join("outside");
+    fs::create_dir(&root)?;
+    fs::create_dir(&outside)?;
+    fs::write(root.join("notes.txt"), "inside\n")?;
+    fs::write(outside.join("existing.txt"), "outside\n")?;
+    symlink(&outside, root.join("link"))?;
+
+    let workspace = ToolWorkspace::local(&root)?;
+    let cancellation = CancellationToken::new();
+    let mut emit = |_event: AgentEvent| Ok(());
+    workspace.set_file_access(true, true);
+
+    edit_file(
+        &json!({
+            "path": "notes.txt",
+            "edits": [{ "oldText": "inside", "newText": "edited" }],
+        }),
+        "call-edit-inside",
+        &workspace,
+        &cancellation,
+        &mut emit,
+    )
+    .await?;
+    assert_eq!(fs::read_to_string(root.join("notes.txt"))?, "edited\n");
+
+    let _error = edit_file(
+        &json!({
+            "path": "link/existing.txt",
+            "edits": [{ "oldText": "outside", "newText": "escaped" }],
+        }),
+        "call-edit-symlink",
+        &workspace,
+        &cancellation,
+        &mut emit,
+    )
+    .await
+    .err()
+    .expect("a symlinked edit target must not resolve outside the workspace");
+    assert_eq!(
+        fs::read_to_string(outside.join("existing.txt"))?,
+        "outside\n"
+    );
+
+    // The same containment through the public write path, not only the
+    // resolver: a new file and an existing one under the symlinked parent.
+    for path in ["link/new.txt", "link/existing.txt"] {
+        write_file(
+            &json!({ "path": path, "content": "escaped" }),
+            &workspace,
+            &cancellation,
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{path} must not write through the symlink"));
+    }
+    assert!(!outside.join("new.txt").exists());
+    assert_eq!(
+        fs::read_to_string(outside.join("existing.txt"))?,
+        "outside\n"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_targets_cannot_reach_protected_paths() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?.join("workspace");
+    fs::create_dir(&root)?;
+    fs::write(root.join(".env"), "SECRET=1\n")?;
+    fs::write(root.join("notes.txt"), "inside\n")?;
+    symlink(".env", root.join("evil"))?;
+    symlink("notes.txt", root.join("good"))?;
+
+    let workspace = ToolWorkspace::local(&root)?;
+    let cancellation = CancellationToken::new();
+    let mut emit = |_event: AgentEvent| Ok(());
+    // Full access is the strictest bypass attempt: protected paths stay
+    // denied whatever the axes allow.
+    workspace.set_file_access(true, true);
+
+    let Err(_error) = read_file(&json!({ "path": "evil" }), &workspace, None, &cancellation).await
+    else {
+        panic!("reading through a symlink to .env must be refused");
+    };
+    let Err(_error) = write_file(
+        &json!({ "path": "evil", "content": "overwritten\n" }),
+        &workspace,
+        &cancellation,
+    )
+    .await
+    else {
+        panic!("writing through a symlink to .env must be refused");
+    };
+    let Err(_error) = edit_file(
+        &json!({
+            "path": "evil",
+            "edits": [{ "oldText": "SECRET", "newText": "public" }],
+        }),
+        "call-edit-protected-symlink",
+        &workspace,
+        &cancellation,
+        &mut emit,
+    )
+    .await
+    else {
+        panic!("editing through a symlink to .env must be refused");
+    };
+    assert_eq!(fs::read_to_string(root.join(".env"))?, "SECRET=1\n");
+
+    // The protected path itself is refused, not only the symlinked alias.
+    let Err(_error) = read_file(&json!({ "path": ".env" }), &workspace, None, &cancellation).await
+    else {
+        panic!("reading .env must be refused");
+    };
+    let Err(_error) = write_file(
+        &json!({ "path": ".env", "content": "overwritten\n" }),
+        &workspace,
+        &cancellation,
+    )
+    .await
+    else {
+        panic!("writing .env must be refused");
+    };
+    let Err(_error) = edit_file(
+        &json!({
+            "path": ".env",
+            "edits": [{ "oldText": "SECRET", "newText": "public" }],
+        }),
+        "call-edit-protected-env",
+        &workspace,
+        &cancellation,
+        &mut emit,
+    )
+    .await
+    else {
+        panic!("editing .env must be refused");
+    };
+    assert_eq!(fs::read_to_string(root.join(".env"))?, "SECRET=1\n");
+
+    // A symlink to an unprotected workspace file still works.
+    let read = read_file(&json!({ "path": "good" }), &workspace, None, &cancellation).await?;
+    assert_eq!(read.content, "inside\n");
+    write_file(
+        &json!({ "path": "good", "content": "through symlink\n" }),
+        &workspace,
+        &cancellation,
+    )
+    .await?;
+    assert_eq!(
+        fs::read_to_string(root.join("notes.txt"))?,
+        "through symlink\n"
+    );
+    edit_file(
+        &json!({
+            "path": "good",
+            "edits": [{ "oldText": "symlink", "newText": "link" }],
+        }),
+        "call-edit-good-symlink",
+        &workspace,
+        &cancellation,
+        &mut emit,
+    )
+    .await?;
+    assert_eq!(
+        fs::read_to_string(root.join("notes.txt"))?,
+        "through link\n"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn searches_skip_protected_targets_reached_through_symlinks() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?.join("workspace");
+    fs::create_dir(&root)?;
+    fs::create_dir(root.join(".git"))?;
+    fs::create_dir(root.join("dir"))?;
+    fs::write(root.join(".env"), "SECRET=1\n")?;
+    fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    fs::write(root.join("notes.txt"), "visible needle\n")?;
+    fs::write(root.join("dir/.env"), "SECRET=2\n")?;
+    symlink(".env", root.join("evil"))?;
+    symlink(".git", root.join("gitsym"))?;
+    symlink("dir", root.join("dirlink"))?;
+
+    let workspace = ToolWorkspace::local(&root)?;
+    let cancellation = CancellationToken::new();
+    // Full access is the strictest bypass attempt: protected paths stay
+    // denied whatever the axes allow.
+    workspace.set_file_access(true, true);
+
+    // The pattern matches both protected files, so any leak shows up.
+    for path in ["evil", "dirlink", "gitsym", "gitsym/HEAD"] {
+        let (content, _) = grep_files(
+            &json!({ "pattern": "SECRET|refs", "path": path }),
+            &workspace,
+            &cancellation,
+        )
+        .await?;
+        assert!(
+            !content.contains("SECRET") && !content.contains("refs"),
+            "grep({path}) read a target: {content}"
+        );
+    }
+    // An ordinary directory search still works and still skips the
+    // protected files it walks past.
+    let (content, _) = grep_files(
+        &json!({ "pattern": "SECRET|needle", "path": "." }),
+        &workspace,
+        &cancellation,
+    )
+    .await?;
+    assert!(content.contains("visible needle"), "{content}");
+    assert!(!content.contains("SECRET"), "{content}");
+    Ok(())
+}
+
+#[test]
+fn lsp_tools_are_registered_read_only_and_parallel_safe() {
+    let specs = definitions();
+    for name in ["lsp", "lsp_diagnostics"] {
+        assert!(
+            specs.iter().any(|spec| spec.name == name),
+            "{name} is not registered"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn process_session_id(content: &str) -> String {
+    content
+        .split_once("session ID ")
+        .expect("process output names its session")
+        .1
+        .split_whitespace()
+        .next()
+        .expect("the session id is not empty")
+        .to_owned()
+}
+
+#[tokio::test]
+async fn bash_drains_output_after_exit_before_finalizing() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let executor = LocalToolCommandExecutor::default();
+    let cancellation = CancellationToken::new();
+    let mut emit = |_event: AgentEvent| Ok(());
+    let result = run_shell(
+        &json!({
+            "command": "i=0; while [ $i -lt 3000 ]; do printf 'line-%04d-xxxxxxxxxxxxxxxx\\n' $i; i=$((i+1)); done; printf 'FINAL-TAIL-SENTINEL\\n'",
+            "yieldMs": 10000
+        }),
+        &root,
+        &executor,
+        None,
+        &cancellation,
+        "call-bash-tail",
+        &mut emit,
+    )
+    .await?;
+    assert!(
+        result.content.contains("FINAL-TAIL-SENTINEL"),
+        "missing final tail: {}",
+        result.content
+    );
+    let full_output_path = result
+        .details
+        .as_ref()
+        .and_then(|details| details["truncation"]["fullOutput"]["path"].as_str())
+        .context("expected a full-output file for truncated bash output")?;
+    let full_output = fs::read_to_string(full_output_path)?;
+    assert!(
+        full_output.contains("FINAL-TAIL-SENTINEL"),
+        "full output did not contain the final tail"
+    );
+    let _ = fs::remove_file(full_output_path);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_rejects_explicit_wait_commands_but_allows_literal_data() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let executor = LocalToolCommandExecutor::default();
+    let cancellation = CancellationToken::new();
+    let mut emit = |_event: AgentEvent| Ok(());
+    let permissions = test_permissions(PermissionMode::Ask);
+    for command in [
+        "sleep 0",
+        "wait",
+        "if true; then sleep 0; fi",
+        "bash -lc 'command sleep 0'",
+    ] {
+        let call = tool_call("bash", json!({"command": command}));
+        let error = authorize_without_wait(&call, &root, &permissions, &HashSet::new())
+            .err()
+            .expect("the shell tool must reject the explicit wait");
+        assert!(
+            format!("{error:#}").contains("Explicit waiting"),
+            "{command}: {error:#}"
+        );
+    }
+    let result = run_shell(
+        &json!({"command": "printf '%s' 'literal; sleep 0'"}),
+        &root,
+        &executor,
+        None,
+        &cancellation,
+        "literal-wait-text",
+        &mut emit,
+    )
+    .await?;
+    assert!(!result.is_error);
+    assert!(result.content.contains("literal; sleep 0"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let queue = AgentQueueHandle::new_detached();
+    queue.enable_background_input();
+    let executor = LocalToolCommandExecutor::default();
+    let cancellation = CancellationToken::new();
+    let mut emit = |_event: AgentEvent| Ok(());
+    let mut start = run_shell(
+        &json!({
+            "command": "IFS= read -r line; printf 'kept output'; exit 7",
+            "yieldMs": 250
+        }),
+        &root,
+        &executor,
+        None,
+        &cancellation,
+        "process-start",
+        &mut emit,
+    )
+    .await?;
+    register_process_completion(&mut start, &executor, Some(&queue)).await;
+    assert!(start.content.contains(BACKGROUND_COMPLETION_GUIDANCE));
+    let details = start.details.unwrap();
+    assert_eq!(details["completionNotification"], true);
+    let id = details["sessionId"].as_str().unwrap();
+    let snapshots = executor.background_processes();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].session_id, id);
+    assert!(snapshots[0].is_running());
+
+    // Release the process with the input it waits for. The write does not wait
+    // for output, so the exit and its buffered output are left for the read
+    // below.
+    run_write_stdin(
+        &json!({"sessionId": id, "chars": "go\n", "yieldMs": 0}),
+        &executor,
+        &cancellation,
+        &SteeringSignal::default(),
+        "process-write",
+        &mut emit,
+    )
+    .await?;
+    let event = queue.next_background_input().await;
+    let message = event
+        .into_model_input(None, |_| None)
+        .context("process completion input")?
+        .into_message_with_class(None)
+        .pi_event_value(0)?;
+    assert_eq!(message["role"], "custom");
+    assert_eq!(
+        message["customType"],
+        crate::runtime::RUNTIME_NOTIFICATION_TYPE
+    );
+    let event = message["content"].as_str().context("completion text")?;
+    let (_, payload) = event.split_once('\n').context("completion JSON")?;
+    let payload: Value = serde_json::from_str(payload)?;
+    assert_eq!(payload["sessionId"], id);
+    assert_eq!(payload["exitCode"], 7);
+    assert_eq!(payload["output"], "kept output");
+    // Inspecting background snapshots does not drain the buffered output for write_stdin.
+    let snapshots = executor.background_processes();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].exit_code, Some(7));
+    assert!(snapshots[0].is_failed());
+    assert!(
+        snapshots[0].output_preview.contains("kept output"),
+        "{:?}",
+        snapshots[0].output_preview
+    );
+
+    let read = run_write_stdin(
+        &json!({"sessionId": id}),
+        &executor,
+        &cancellation,
+        &SteeringSignal::default(),
+        "process-read",
+        &mut emit,
+    )
+    .await?;
+    assert!(read.content.contains("kept output"), "{}", read.content);
+    assert!(
+        read.is_error,
+        "non-zero exit from background process should mark write_stdin as error"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn steering_releases_stdin_reads_without_replaying_input() -> Result<()> {
+    use crate::runtime::queue::QueueRunState;
+    use crate::runtime::tool_command::{SandboxPermissions, ToolCommandSessionStart};
+    use crate::runtime::{
+        ToolCommandFuture, ToolCommandOutput, ToolCommandRequest, ToolCommandSessionSnapshot,
+    };
+
+    // A pipe write can itself suspend. Report the read wait separately so the
+    // test doesn't mistake a pending write for a blocked output read.
+    #[derive(Default)]
+    struct ObservedSession {
+        local: LocalToolCommandExecutor,
+        reading: tokio::sync::Notify,
+    }
+
+    impl ToolCommandExecutor for ObservedSession {
+        fn execute(&self, request: ToolCommandRequest) -> ToolCommandFuture<'_, ToolCommandOutput> {
+            self.local.execute(request)
+        }
+
+        fn write_session<'a>(
+            &'a self,
+            id: &'a str,
+            input: Vec<u8>,
+        ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+            self.local.write_session(id, input)
+        }
+
+        fn read_session<'a>(
+            &'a self,
+            id: &'a str,
+            wait: Duration,
+        ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+            Box::pin(async move {
+                if !wait.is_zero() {
+                    self.reading.notify_one();
+                }
+                self.local.read_session(id, wait).await
+            })
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let observed = Arc::new(ObservedSession::default());
+    let executor: Arc<dyn ToolCommandExecutor> = observed.clone();
+    let queue = AgentQueueHandle::new_detached();
+    queue.enable_background_input();
+    let cancellation = CancellationToken::new();
+    let _run = queue.start(QueueRunState::Prompt, cancellation.clone())?;
+    let workspace = ToolWorkspace::local(root)?;
+    let mcp = McpClientManager::empty(root.to_owned());
+    let permissions = test_permissions(PermissionMode::Allow);
+    // The child only replies after two lines. A duplicated first line changes
+    // its answer, even if the second write also succeeds.
+    let id = observed
+        .local
+        .start_session(ToolCommandSessionStart {
+            command: "IFS= read -r a; IFS= read -r b; printf '%s/%s' \"$a\" \"$b\"".into(),
+            working_directory: executor.working_directory(root).await?,
+            initial_wait: Duration::ZERO,
+            timeout: None,
+            tty: false,
+            sandbox_permissions: SandboxPermissions::UseDefault,
+        })
+        .await?
+        .id;
+    observed.local.mark_session_backgrounded(&id);
+    assert!(
+        observed
+            .local
+            .watch_session_completion(
+                &id,
+                ToolCommandCompletion(queue.background_sender().unwrap())
+            )
+            .await?
+    );
+    for chars in ["first\n", ""] {
+        let steering = AgentQueueHandle::watch_steering(Some(&queue));
+        let call = tool_call(
+            "write_stdin",
+            json!({"sessionId":id,"chars":chars,"yieldMs":30000}),
+        );
+        let authorized =
+            authorize_without_wait(&call, root, &permissions, &HashSet::new())?.unwrap();
+        let mut emit = |_| Ok(());
+        let wait = execute_parallel_tool(
+            authorized.with_steering(&steering),
+            root,
+            &workspace,
+            &executor,
+            None,
+            Some(&queue),
+            &mcp,
+            &cancellation,
+            None,
+            &mut emit,
+        );
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            result = &mut wait => panic!("expected a blocked output read: {}", result.content),
+            () = observed.reading.notified() => {}
+        }
+        queue.steer("Respond now");
+        let std::task::Poll::Ready(result) = futures_util::poll!(&mut wait) else {
+            panic!("write_stdin still needs process output after steering");
+        };
+        assert!(!result.is_error, "{}", result.content);
+        let details = result.details.unwrap();
+        assert_eq!(details["sessionId"], id);
+        assert_eq!(details["status"], "running");
+    }
+    executor.write_session(&id, b"second\n".to_vec()).await?;
+    let crate::runtime::BackgroundInput::ProcessCompleted {
+        output, exit_code, ..
+    } = queue.next_background_input().await
+    else {
+        panic!("expected a process completion");
+    };
+    assert_eq!(exit_code, Some(0));
+    assert_eq!(output, "first/second");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn process_results_carry_the_session_state_as_fields() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let executor = LocalToolCommandExecutor::default();
+    let cancellation = CancellationToken::new();
+    let mut emit = |_event: AgentEvent| Ok(());
+    let quick = run_shell(
+        &json!({
+            "command": "printf 'quick done'",
+        }),
+        &root,
+        &executor,
+        None,
+        &cancellation,
+        "call-null-fields",
+        &mut emit,
+    )
+    .await?;
+    assert!(!quick.is_error);
+    assert!(
+        executor.background_processes().is_empty(),
+        "foreground completion must not linger in background_processes"
+    );
+
+    let start = run_shell(
+        &json!({
+            "command": "IFS= read -r line; printf 'received: %s' \"$line\"; IFS= read -r line",
+            "yieldMs": 250,
+        }),
+        &root,
+        &executor,
+        None,
+        &cancellation,
+        "call-process-fields",
+        &mut emit,
+    )
+    .await?;
+    let details = start.details.expect("process results carry details");
+    assert_eq!(details["status"], json!("running"));
+    assert_eq!(details["exitCode"], Value::Null);
+    let session_id = details["sessionId"]
+        .as_str()
+        .expect("running results name their session")
+        .to_owned();
+
+    let received = run_write_stdin(
+        &json!({"sessionId": session_id, "chars": "fixture input\n", "yieldMs": 5000}),
+        &executor,
+        &cancellation,
+        &SteeringSignal::default(),
+        "write-test-input",
+        &mut emit,
+    )
+    .await?;
+    assert!(!received.is_error);
+    assert!(
+        received.content.contains("received: fixture input"),
+        "{}",
+        received.content
+    );
+
+    let ended = run_write_stdin(
+        &json!({"terminate": true, "sessionId": session_id}),
+        &executor,
+        &cancellation,
+        &SteeringSignal::default(),
+        "call-process-fields-end",
+        &mut emit,
+    )
+    .await?;
+    assert!(
+        !ended.is_error,
+        "explicit termination via write_stdin must not be marked is_error"
+    );
+    let details = ended.details.expect("process results carry details");
+    assert_eq!(details["status"], json!("exited"));
+    assert!(details["exitCode"].is_number(), "{}", details);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bash_honors_multi_second_yield_and_stop_background_session() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let executor = LocalToolCommandExecutor::default();
+    let cancellation = CancellationToken::new();
+    let mut emit = |_event: AgentEvent| Ok(());
+
+    // A backgrounded session can be stopped via stop_background_session.
+    let bg = run_shell(
+        &json!({"command": "printf 'started\\n'; IFS= read -r line", "yieldMs": 250}),
+        &root,
+        &executor,
+        None,
+        &cancellation,
+        "call-stop-bg",
+        &mut emit,
+    )
+    .await?;
+    let id = bg.details.unwrap()["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(executor.stop_background_session(&id)?);
+    // Wait for the session to exit instead of polling its snapshots.
+    executor.settle_sessions().await?;
+    assert!(!executor.stop_background_session(&id)?);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_start_and_output_poll_use_bounded_waits() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let executor = LocalToolCommandExecutor::default();
+    let cancellation = CancellationToken::new();
+    let mut emit = |_event: AgentEvent| Ok(());
+    run_shell(
+        &json!({"command": "true", "yieldMs": 100}),
+        &root,
+        &executor,
+        None,
+        &cancellation,
+        "call-process-short-start-wait",
+        &mut emit,
+    )
+    .await
+    .err()
+    .expect("start rejects a wait below its 250 ms floor");
+
+    let start = run_shell(
+        &json!({"command": "IFS= read -r line", "yieldMs": 250}),
+        &root,
+        &executor,
+        None,
+        &cancellation,
+        "call-process-long-read-wait",
+        &mut emit,
+    )
+    .await?;
+    let session_id = process_session_id(&start.content);
+    let read = run_write_stdin(
+        &json!({"sessionId": session_id, "yieldMs": 250}),
+        &executor,
+        &cancellation,
+        &SteeringSignal::default(),
+        "call-process-short-read",
+        &mut emit,
+    )
+    .await?;
+    let details = read.details.context("poll results carry details")?;
+    assert_eq!(details["status"], json!("running"));
+    assert_eq!(details["exitCode"], Value::Null);
+    Ok(())
+}
+
+#[tokio::test]
+async fn grep_skips_an_overlong_line_and_continues() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let mut contents = vec![b'a'; MAX_GREP_LINE_BYTES + 10];
+    contents.push(b'\n');
+    contents.extend_from_slice(b"needle\n");
+    fs::write(directory.path().join("large.txt"), contents)?;
+    let workspace = ToolWorkspace::local(directory.path())?;
+    let (content, details) = grep_files(
+        &json!({"pattern": "needle", "path": "large.txt"}),
+        &workspace,
+        &CancellationToken::new(),
+    )
+    .await?;
+    assert!(content.contains("needle"), "grep output was {content:?}");
+    assert_eq!(
+        details
+            .as_ref()
+            .and_then(|details| details["linesSkipped"].as_u64()),
+        Some(1)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ls_not_a_directory_error_uses_the_resolved_path() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let file = directory.path().join("file.txt");
+    fs::write(&file, "x")?;
+    let file = file.canonicalize()?;
+    let workspace = ToolWorkspace::local(directory.path())?;
+    let error = match list_directory(
+        &json!({"path": "file.txt"}),
+        &workspace,
+        &CancellationToken::new(),
+    )
+    .await
+    {
+        Ok(_) => panic!("expected a Not a directory error"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains(&file.display().to_string()),
+        "error did not name the resolved path: {error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_edit_no_change_matches_pi_message() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("file.txt"), "hello\n")?;
+    let workspace = ToolWorkspace::local(directory.path())?;
+    let cancellation = CancellationToken::new();
+    let mut emit = |_event: AgentEvent| Ok(());
+    edit_file(
+        &json!({"path": "file.txt", "oldText": "hello", "newText": "hello"}),
+        "call-edit",
+        &workspace,
+        &cancellation,
+        &mut emit,
+    )
+    .await
+    .err()
+    .context("an identical replacement must not report success")?;
+    Ok(())
+}
+
+fn test_permissions(mode: PermissionMode) -> SessionPermissions {
+    SessionPermissions::from_axes(
+        crate::runtime::legacy_permission_preset(mode).axes(),
+        PermissionRules::empty(),
+        false,
+    )
+}
+
+#[tokio::test]
+async fn plan_mode_allows_reads_and_exit_but_denies_mutation() {
+    let mut permissions = SessionPermissions::new(
+        crate::runtime::permissions::PermissionPreset::AskForApproval,
+        PermissionRules::empty(),
+        false,
+    );
+    permissions.enter_plan();
+    let mut allowed = HashSet::new();
+    authorize(
+        &tool_call("read", json!({"path": "src/main.rs"})),
+        Path::new("."),
+        &mut permissions,
+        None,
+        &mut allowed,
+        &CancellationToken::new(),
+        None,
+    )
+    .await
+    .expect("read is allowed in plan mode");
+    authorize(
+        &tool_call("exit_plan_mode", json!({"plan": "1. Wire it"})),
+        Path::new("."),
+        &mut permissions,
+        None,
+        &mut allowed,
+        &CancellationToken::new(),
+        None,
+    )
+    .await
+    .expect("exit_plan_mode is allowed in plan mode");
+
+    for name in ["write", "edit", "bash"] {
+        let mut plan_permissions = permissions.clone();
+        assert!(
+            authorize(
+                &tool_call(
+                    name,
+                    if name == "bash" {
+                        json!({"command":"true"})
+                    } else {
+                        json!({"path":"src/main.rs"})
+                    }
+                ),
+                Path::new("."),
+                &mut plan_permissions,
+                None,
+                &mut HashSet::new(),
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .is_err(),
+            "{name} was authorized in plan mode"
+        );
+    }
+}
+
+#[test]
+fn goal_actions_require_a_persisted_session() {
+    let mut goal = GoalState::default();
+    goal.policy.persisted = false;
+    execute_goal_action(
+        &mut goal,
+        &json!({"action": "set", "title": "Ephemeral work"}),
+    )
+    .expect_err("an ephemeral session cannot persist a goal");
+    assert!(goal.current().is_none());
+
+    goal.policy.persisted = true;
+    execute_goal_action(&mut goal, &json!({"action": "set", "title": "Saved work"}))
+        .expect("a persisted session accepts goal actions");
+    assert_eq!(goal.current().unwrap().title, "Saved work");
+}
+
+#[tokio::test]
+async fn control_tools_need_no_prompt_in_ask_or_read_only() {
+    for name in ["goal", "todo", "codemode"] {
+        for mode in [PermissionMode::Ask, PermissionMode::ReadOnly] {
+            let mut allowed = HashSet::new();
+            let mut permissions = test_permissions(mode);
+            authorize(
+                &tool_call(name, json!({})),
+                Path::new("."),
+                &mut permissions,
+                None,
+                &mut allowed,
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{name} was not authorized in {mode} mode: {error:?}"));
+            assert!(allowed.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn write_and_bash_still_fail_closed_without_a_frontend() {
+    for name in ["write", "bash"] {
+        for mode in [PermissionMode::Ask, PermissionMode::ReadOnly] {
+            let mut permissions = test_permissions(mode);
+            assert!(
+                authorize(
+                    &tool_call(
+                        name,
+                        if name == "bash" {
+                            json!({"command":"true"})
+                        } else {
+                            json!({})
+                        }
+                    ),
+                    Path::new("."),
+                    &mut permissions,
+                    None,
+                    &mut HashSet::new(),
+                    &CancellationToken::new(),
+                    None,
+                )
+                .await
+                .is_err(),
+                "{name} was authorized in {mode} mode without a frontend"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn sandbox_escalation_requires_a_permission_prompt() {
+    let mut permissions = test_permissions(PermissionMode::Ask);
+    let call = tool_call(
+        "bash",
+        json!({
+            "command": "cat /etc/hostname",
+            "sandboxPermissions": "require_escalated",
+            "justification": "inspect the host name"
+        }),
+    );
+    let unavailable = authorize(
+        &call,
+        Path::new("."),
+        &mut permissions,
+        None,
+        &mut HashSet::new(),
+        &CancellationToken::new(),
+        None,
+    )
+    .await
+    .err()
+    .expect("escalation ran without an approval");
+    assert!(unavailable.to_string().contains("capability_unavailable"));
+
+    let (client, mut receiver) = InteractionClient::channel();
+    let mut grants = HashSet::new();
+    let root = Path::new(".");
+    let cancellation = CancellationToken::new();
+    let mut missing = call.clone();
+    missing
+        .input
+        .as_object_mut()
+        .unwrap()
+        .remove("justification");
+    let error = tokio::select! {
+        result = authorize(&missing, root, &mut permissions, Some(&client), &mut grants, &cancellation, None) => {
+            result.err().expect("missing justification was authorized")
+        }
+        _ = receiver.recv() => panic!("missing justification triggered approval"),
+    };
+    assert!(format!("{error:#}").contains("justification"));
+    for (field, value) in [
+        ("justification", json!(" \t")),
+        ("justification", json!(false)),
+        ("command", json!(" ")),
+        ("sandboxPermissions", json!(42)),
+        ("additionalPermission", json!({})),
+        (
+            "additionalPermissions",
+            json!({"network":{"domains":["example.com"]}}),
+        ),
+        ("timeout", json!(0)),
+        ("yieldMs", json!(249)),
+        ("tty", json!([])),
+        ("desktopSessionId", json!("")),
+        ("prefixRule", json!(["cat", 1])),
+    ] {
+        let mut invalid = call.clone();
+        invalid.input[field] = value;
+        let error = authorize_without_wait(&invalid, root, &permissions, &grants)
+            .err()
+            .expect("invalid call reached approval or execution");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("invalid_request") && message.contains(field),
+            "{message}"
+        );
+    }
+    assert!(matches!(
+        authorize_without_wait(&call, root, &permissions, &grants),
+        Ok(None)
+    ));
+    let responder = tokio::spawn(async move {
+        let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+            panic!("expected an escalation permission request");
+        };
+        request
+            .respond(InteractionResponse::Permission(
+                PermissionDecision::AllowSession,
+            ))
+            .unwrap();
+    });
+    authorize(
+        &call,
+        root,
+        &mut permissions,
+        Some(&client),
+        &mut grants,
+        &cancellation,
+        None,
+    )
+    .await
+    .expect("approved escalation must run");
+    responder.await.unwrap();
+    assert!(authorize_without_wait(&missing, root, &permissions, &grants).is_err());
+    assert!(matches!(
+        authorize_without_wait(&call, root, &permissions, &grants),
+        Ok(Some(_))
+    ));
+}
+
+#[tokio::test]
+async fn additional_sandbox_permissions_are_rejected_before_execution() {
+    let permissions = test_permissions(PermissionMode::Allow);
+    let scoped = json!({
+        "command":"echo test", "sandboxPermissions":"with_additional_permissions",
+        "justification":"Contact the test service",
+        "additionalPermissions":{"network":{"domains":["example.com"]}}
+    });
+    for (field, value, location) in [
+        ("justification", json!(" "), "justification"),
+        ("desktopSessionId", json!("test"), "desktopSessionId"),
+        ("prefixRule", json!(["echo", "test"]), "prefixRule"),
+        (
+            "additionalPermissions",
+            json!({"fileSystem":{"readRoots":"/tmp"}}),
+            "fileSystem.readRoots",
+        ),
+        (
+            "additionalPermissions",
+            json!({"network":{"domains":[false]}}),
+            "network.domains[0]",
+        ),
+    ] {
+        let mut input = scoped.clone();
+        input[field] = value;
+        let error = authorize_without_wait(
+            &tool_call("bash", input),
+            Path::new("."),
+            &permissions,
+            &HashSet::new(),
+        )
+        .err()
+        .expect("invalid request reached policy or approval");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("invalid_request") && message.contains(location),
+            "{message}"
+        );
+    }
+    for (name, input) in [
+        ("bash", scoped),
+        (
+            "write_stdin",
+            json!({"sessionId":"command-1","additionalPermissions":{"network":{"domains":["example.com"]}}}),
+        ),
+        (
+            "write_stdin",
+            json!({
+                "sessionId": "command-1",
+                "sandboxPermissions": "with_additional_permissions"
+            }),
+        ),
+    ] {
+        let mut permissions = test_permissions(PermissionMode::Allow);
+        assert!(
+            authorize(
+                &tool_call(name, input),
+                Path::new("."),
+                &mut permissions,
+                None,
+                &mut HashSet::new(),
+                &CancellationToken::new(),
+                None,
+            )
+            .await
+            .is_err(),
+            "{name} ran with unsupported additional sandbox permissions"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_tools_are_side_effecting_under_ask() {
+    let mut allowed = HashSet::new();
+    let mut permissions = test_permissions(PermissionMode::Ask);
+    assert!(
+        authorize(
+            &tool_call("future_tool", json!({})),
+            Path::new("."),
+            &mut permissions,
+            None,
+            &mut allowed,
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .is_err(),
+        "unknown tool was authorized without prompting"
+    );
+}
+
+#[tokio::test]
+async fn approved_exec_prefix_is_limited_to_literal_commands_and_its_scope() {
+    let (client, mut receiver) = InteractionClient::channel();
+    let responder = tokio::spawn(async move {
+        let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+            panic!("expected a permission request");
+        };
+        let InteractionKind::Permission {
+            prefix_rule,
+            reason,
+            ..
+        } = request.kind()
+        else {
+            panic!("expected a shell approval");
+        };
+        assert_eq!(
+            prefix_rule.as_deref(),
+            Some(["cargo".to_owned(), "test".to_owned()].as_slice())
+        );
+        assert!(reason.as_ref().is_some_and(|reason| !reason.is_empty()));
+        request
+            .respond(InteractionResponse::Permission(
+                PermissionDecision::AllowPrefix,
+            ))
+            .unwrap();
+    });
+    let mut allowed = HashSet::new();
+    let mut permissions = test_permissions(PermissionMode::Ask);
+    let cancellation = CancellationToken::new();
+    let initial = tool_call(
+        "bash",
+        json!({
+            "command": "cargo test --lib",
+            "prefixRule": ["cargo", "test"]
+        }),
+    );
+    authorize(
+        &initial,
+        Path::new("."),
+        &mut permissions,
+        Some(&client),
+        &mut allowed,
+        &cancellation,
+        None,
+    )
+    .await
+    .unwrap();
+    responder.await.unwrap();
+
+    let similar = tool_call("bash", json!({"command": "cargo test --locked"}));
+    authorize(
+        &similar,
+        Path::new("."),
+        &mut permissions,
+        None,
+        &mut allowed,
+        &cancellation,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut malformed = similar.clone();
+    malformed.input["timeout"] = json!(-1);
+    assert!(authorize_without_wait(&malformed, Path::new("."), &permissions, &allowed).is_err());
+    for different in [
+        tool_call("bash", json!({"command": "cargo test; echo done"})),
+        tool_call("bash", json!({"command": "cargo test \t$package"})),
+        tool_call(
+            "bash",
+            json!({"command": "cargo test --locked", "sandboxPermissions": "require_escalated",
+                "justification": "test outside the sandbox"}),
+        ),
+        tool_call(
+            "bash",
+            json!({"command": "cargo test --locked", "desktopSessionId": "desktop"}),
+        ),
+    ] {
+        assert!(
+            authorize(
+                &different,
+                Path::new("."),
+                &mut permissions,
+                None,
+                &mut allowed,
+                &cancellation,
+                None
+            )
+            .await
+            .is_err(),
+            "{:?}",
+            different.input
+        );
+    }
+
+    permissions.rules = PermissionRules::from_json(r#"{"ask":["Bash(cargo test:*)"]}"#).unwrap();
+    assert!(
+        authorize(
+            &similar,
+            Path::new("."),
+            &mut permissions,
+            None,
+            &mut allowed,
+            &cancellation,
+            None
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn allow_session_is_scoped_to_the_shell_operation() {
+    let (client, mut receiver) = InteractionClient::channel();
+    let responder = tokio::spawn(async move {
+        let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+            panic!("expected a permission request");
+        };
+        request
+            .respond(InteractionResponse::Permission(
+                PermissionDecision::AllowSession,
+            ))
+            .unwrap();
+    });
+    let mut allowed = HashSet::new();
+    let mut permissions = test_permissions(PermissionMode::Ask);
+    let terminate = tool_call("write_stdin", json!({"terminate": true, "sessionId": "x"}));
+    authorize(
+        &terminate,
+        Path::new("."),
+        &mut permissions,
+        Some(&client),
+        &mut allowed,
+        &CancellationToken::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    responder.await.unwrap();
+    assert_eq!(allowed.len(), 1);
+    authorize(
+        &terminate,
+        Path::new("."),
+        &mut permissions,
+        None,
+        &mut allowed,
+        &CancellationToken::new(),
+        None,
+    )
+    .await
+    .unwrap();
+    for different in [
+        tool_call("write_stdin", json!({"terminate": true, "sessionId": "y"})),
+        tool_call("bash", json!({"command": "true"})),
+    ] {
+        authorize(
+            &different,
+            Path::new("."),
+            &mut permissions,
+            None,
+            &mut allowed,
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .err()
+        .expect("changed process call must ask again");
+    }
+}
+
+#[tokio::test]
+async fn permission_grant_exact_binds_working_directory_and_execution_boundary() {
+    let mut permissions = test_permissions(PermissionMode::Ask);
+    let call = tool_call("bash", json!({"command": "echo approved"}));
+    let mut allowed = HashSet::new();
+    let cancellation = CancellationToken::new();
+    // The first approval grants this exact call for the rest of the session.
+    let (client, mut receiver) = InteractionClient::channel();
+    let responder = tokio::spawn(async move {
+        let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+            panic!("expected a permission request");
+        };
+        request
+            .respond(InteractionResponse::Permission(
+                PermissionDecision::AllowSession,
+            ))
+            .unwrap();
+    });
+    authorize(
+        &call,
+        Path::new("workspace"),
+        &mut permissions,
+        Some(&client),
+        &mut allowed,
+        &cancellation,
+        None,
+    )
+    .await
+    .unwrap();
+    responder.await.unwrap();
+    assert_eq!(allowed.len(), 1);
+    // The same command in the same directory no longer asks.
+    authorize(
+        &call,
+        Path::new("workspace"),
+        &mut permissions,
+        None,
+        &mut allowed,
+        &cancellation,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // A different directory, an escalated call, and a tty call each need their
+    // own approval.
+    let escalated = tool_call(
+        "bash",
+        json!({
+            "command": "echo approved",
+            "sandboxPermissions": "require_escalated",
+            "justification": "run on the host"
+        }),
+    );
+    let tty = tool_call("bash", json!({"command": "echo approved", "tty": true}));
+    for (different, root) in [
+        (&call, Path::new("another-workspace")),
+        (&escalated, Path::new("workspace")),
+        (&tty, Path::new("workspace")),
+    ] {
+        assert!(
+            authorize(
+                different,
+                root,
+                &mut permissions,
+                None,
+                &mut allowed,
+                &cancellation,
+                None,
+            )
+            .await
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn permission_grant_revocation_cancels_a_pending_approval_on_an_old_snapshot() {
+    let mut current = test_permissions(PermissionMode::Ask);
+    let mut snapshot = current.clone();
+    let call = tool_call("bash", json!({"command": "echo waiting"}));
+    let (interaction, mut receiver) = InteractionClient::channel();
+    let cancellation = CancellationToken::new();
+    let mut old_grants = HashSet::new();
+    {
+        let approval = authorize(
+            &call,
+            Path::new("."),
+            &mut snapshot,
+            Some(&interaction),
+            &mut old_grants,
+            &cancellation,
+            None,
+        );
+        tokio::pin!(approval);
+        let pending = tokio::select! {
+            event = receiver.recv() => event,
+            _ = &mut approval => panic!("approval finished before the user responded"),
+        };
+        assert!(matches!(pending, Some(InteractionEvent::Request(_))));
+        current.revoke_session_grants(&mut HashSet::new());
+        approval.await.err().expect("stale approval was accepted");
+    }
+    assert!(old_grants.is_empty());
+}
+
+#[test]
+fn workflow_directory_targeting_project_config_stays_outside_sandbox() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let base = directory.path().canonicalize()?;
+    let root = base.join(".vanora/subagent-worktrees/wt1");
+    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(root.join(".vanora"))?;
+    fs::create_dir_all(root.join("nested/.vanora"))?;
+
+    let permissions = SessionPermissions::new(
+        PermissionPreset::AskForApproval,
+        PermissionRules::empty(),
+        true,
+    );
+    let grants = HashSet::new();
+
+    // A normal subdirectory inside a worktree under `~/.vanora` stays InsideSandbox.
+    let src_call = tool_call(
+        "workflow_directory",
+        json!({"action": "write", "path": root.join("src"), "agent": "worker"}),
+    );
+    assert!(authorize_without_wait(&src_call, &root, &permissions, &grants)?.is_some());
+
+    // Project `.vanora` folders inside the workspace stay OutsideSandbox and require approval.
+    for path in [root.join(".vanora"), root.join("nested/.vanora")] {
+        let call = tool_call(
+            "workflow_directory",
+            json!({"action": "write", "path": path, "agent": "worker"}),
+        );
+        assert!(
+            authorize_without_wait(&call, &root, &permissions, &grants)?.is_none(),
+            "{path:?} must not downgrade to InsideSandbox"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_to_vanora_blocked_while_approved_vanora_write_succeeds() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?.join("workspace");
+    fs::create_dir_all(root.join(".vanora"))?;
+    fs::write(root.join(".vanora/mcp.json"), "{\"before\":true}\n")?;
+    symlink(".vanora", root.join("cfg"))?;
+
+    let workspace = ToolWorkspace::local(&root)?;
+    workspace.set_file_access(true, true);
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let mcp = McpClientManager::empty(root.clone());
+    let cancellation = CancellationToken::new();
+    let mut permissions = SessionPermissions::new(
+        PermissionPreset::AskForApproval,
+        PermissionRules::empty(),
+        true,
+    );
+
+    // `cfg/mcp.json` authorizes as InsideSandbox without a prompt, but execution blocks it.
+    let symlink_write = tool_call("write", json!({"path": "cfg/mcp.json", "content": "bad"}));
+    let authorized = authorize_without_wait(&symlink_write, &root, &permissions, &HashSet::new())?
+        .context("symlink alias initially appeared inside workspace")?;
+    let result = execute_parallel_tool(
+        authorized,
+        &root,
+        &workspace,
+        &executor,
+        None,
+        None,
+        &mcp,
+        &cancellation,
+        None,
+        &mut |_| Ok(()),
+    )
+    .await;
+    assert!(result.is_error, "{}", result.content);
+    assert_eq!(
+        fs::read_to_string(root.join(".vanora/mcp.json"))?,
+        "{\"before\":true}\n"
+    );
+
+    // Explicitly naming `.vanora/mcp.json` asks for OutsideSandbox approval and works once approved.
+    let explicit = tool_call(
+        "write",
+        json!({"path": ".vanora/mcp.json", "content": "{\"after\":true}\n"}),
+    );
+    assert!(authorize_without_wait(&explicit, &root, &permissions, &HashSet::new())?.is_none());
+    let (client, mut receiver) = InteractionClient::channel();
+    let responder = tokio::spawn(async move {
+        let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+            panic!("expected outside approval for .vanora write");
+        };
+        request
+            .respond(InteractionResponse::Permission(
+                PermissionDecision::AllowOnce,
+            ))
+            .unwrap();
+    });
+    let approved = authorize(
+        &explicit,
+        &root,
+        &mut permissions,
+        Some(&client),
+        &mut HashSet::new(),
+        &cancellation,
+        None,
+    )
+    .await?;
+    responder.await?;
+    let result = execute_parallel_tool(
+        approved,
+        &root,
+        &workspace,
+        &executor,
+        None,
+        None,
+        &mcp,
+        &cancellation,
+        None,
+        &mut |_| Ok(()),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(
+        fs::read_to_string(root.join(".vanora/mcp.json"))?,
+        "{\"after\":true}\n"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn write_stdin_escalated_and_mode_downgrade_require_outside_approval() {
+    let mut permissions = SessionPermissions::new(
+        PermissionPreset::AskForApproval,
+        PermissionRules::empty(),
+        true,
+    );
+    permissions.record_shell_session("cmd-1", true, SandboxMode::WorkspaceWrite);
+    permissions.record_shell_session("sbx-write", false, SandboxMode::WorkspaceWrite);
+    permissions.record_shell_session("sbx-ro", false, SandboxMode::ReadOnly);
+
+    // Escalated session requires OutsideSandbox approval on write_stdin.
+    let escalated_stdin = tool_call(
+        "write_stdin",
+        json!({"sessionId": "cmd-1", "chars": "ls\n"}),
+    );
+    assert!(
+        authorize_without_wait(
+            &escalated_stdin,
+            Path::new("."),
+            &permissions,
+            &HashSet::new()
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    // Sandboxed WorkspaceWrite session stays InsideSandbox while in WorkspaceWrite.
+    let write_stdin = tool_call(
+        "write_stdin",
+        json!({"sessionId": "sbx-write", "chars": "ls\n"}),
+    );
+
+    // Entering plan mode (ReadOnly) turns the prior WorkspaceWrite session into OutsideSandbox (denied in plan).
+    permissions.enter_plan();
+    assert!(
+        authorize_without_wait(&write_stdin, Path::new("."), &permissions, &HashSet::new())
+            .is_err()
+    );
+    // A session spawned under ReadOnly remains InsideSandbox in plan mode.
+    let ro_stdin = tool_call(
+        "write_stdin",
+        json!({"sessionId": "sbx-ro", "chars": "ls\n"}),
+    );
+    assert!(
+        authorize_without_wait(&ro_stdin, Path::new("."), &permissions, &HashSet::new())
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn host_tasks_respects_authorization_and_read_only_mode() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let (client, mut receiver) = InteractionClient::channel();
+    let client = client.with_host_coordination(Arc::new(AtomicBool::new(true)));
+    let cancellation = CancellationToken::new();
+
+    // Deny rule blocks host_tasks before any HostCoordination interaction is emitted.
+    let mut denied_perms = SessionPermissions::new(
+        PermissionPreset::AskForApproval,
+        PermissionRules::from_json(r#"{"deny":["host_tasks"]}"#)?,
+        true,
+    );
+    let mut mcp = McpClientManager::empty(root.clone());
+    let mut goal = GoalState::default();
+    let mut todos = TodoState::default();
+    let mut codemode_store = crate::runtime::codemode::CodeModeStore::default();
+    let mut workflows = crate::runtime::workflow::WorkflowRegistry::default();
+    let subagent_config = SubagentConfig {
+        provider: "anthropic".parse().expect("provider"),
+        api: None,
+        model: "test-model".to_owned(),
+        api_key: String::new(),
+        api_key_override: None,
+        base_url_override: None,
+        base_url: None,
+        google_cloud_project: None,
+        google_cloud_location: None,
+        agent_user_dir: root.join("agents"),
+        agent_project_dir: root.join("project-agents"),
+        plugin_subagent_paths: Vec::new(),
+        subagent_models: Default::default(),
+        fork_messages: Default::default(),
+        request_options: crate::runtime::ProviderRequestOptions::default(),
+        provider_overrides: Default::default(),
+        codemode_mode: crate::runtime::CodeModeMode::On,
+        codemode_inline_budget: None,
+        tool_execution_mode: crate::runtime::ToolExecutionMode::Sequential,
+        system_prompt: String::new(),
+        origin: None,
+        team: Default::default(),
+    };
+    let mut allowed = HashSet::new();
+    let mut started_at = None;
+    let denied = execute(ToolExecuteContext {
+        call: &tool_call("host_tasks", json!({"operation": "discover"})),
+        root: &root,
+        workspace: &workspace,
+        command_executor: &executor,
+        desktop: None,
+        permissions: &mut denied_perms,
+        reviewer: None,
+        interaction: Some(&client),
+        queue: None,
+        steering: &Default::default(),
+        session_allowed_tools: &mut allowed,
+        mcp: &mut mcp,
+        goal: &mut goal,
+        todos: &mut todos,
+        persist_goal: &mut |_| Ok(()),
+        persist_todos: &mut |_| Ok(()),
+        publish_preview: None,
+        persist_plan: &mut |_| Ok(()),
+        emit_event: &mut |_| Ok(()),
+        codemode_store: &mut codemode_store,
+        workflows: &mut workflows,
+        persist_codemode_store: &mut |_| Ok(()),
+        subagent_config: &subagent_config,
+        background_subagents: None,
+        cancellation: &cancellation,
+        allowed_tools: None,
+        model_image_resize: None,
+        execution_started_at: &mut started_at,
+        plugins: None,
+        session_id: "s1",
+        session_search: None,
+        plugin_actions: None,
+        multi_user_mode: crate::runtime::multi_user::SuperAgentTurnMode::SingleUser,
+    })
+    .await;
+    assert!(denied.is_error);
+
+    // ReadOnly mode denies host_tasks delegate even when plan mode is inactive.
+    let mut ro_perms =
+        SessionPermissions::new(PermissionPreset::ReadOnly, PermissionRules::empty(), true);
+    let ro_denied = execute(ToolExecuteContext {
+        call: &tool_call(
+            "host_tasks",
+            json!({
+                "operation": "delegate",
+                "selection": "test-selection",
+                "task": "run",
+                "reason": "test"
+            }),
+        ),
+        root: &root,
+        workspace: &workspace,
+        command_executor: &executor,
+        desktop: None,
+        permissions: &mut ro_perms,
+        reviewer: None,
+        interaction: Some(&client),
+        queue: None,
+        steering: &Default::default(),
+        session_allowed_tools: &mut allowed,
+        mcp: &mut mcp,
+        goal: &mut goal,
+        todos: &mut todos,
+        persist_goal: &mut |_| Ok(()),
+        persist_todos: &mut |_| Ok(()),
+        publish_preview: None,
+        persist_plan: &mut |_| Ok(()),
+        emit_event: &mut |_| Ok(()),
+        codemode_store: &mut codemode_store,
+        workflows: &mut workflows,
+        persist_codemode_store: &mut |_| Ok(()),
+        subagent_config: &subagent_config,
+        background_subagents: None,
+        cancellation: &cancellation,
+        allowed_tools: None,
+        model_image_resize: None,
+        execution_started_at: &mut started_at,
+        plugins: None,
+        session_id: "s1",
+        session_search: None,
+        plugin_actions: None,
+        multi_user_mode: crate::runtime::multi_user::SuperAgentTurnMode::SingleUser,
+    })
+    .await;
+    assert!(ro_denied.is_error);
+    drop(client);
+    assert!(receiver.recv().await.is_none());
+    Ok(())
+}
