@@ -9,11 +9,12 @@ jobs:
     timeout-minutes: 75
     env:
       TARGET: aarch64-apple-darwin
-      SOURCE_SHA: a3bb282ccd186d33ff3a9af6529daa7e30aca9c6
+      SOURCE_SHA: 685a616ffa61a978539c2b0a214463c1f1e1102a
       CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v7
         with:
+          repository: VANORA-Team/vanora
           ref: ${{ env.SOURCE_SHA }}
           submodules: recursive
           persist-credentials: false
